@@ -35,6 +35,18 @@
 | 耳机 | 已用 AirPods Pro 2 测试。其他耳机只要支持 44.1 kHz 双声道 SBC，应该也可以使用，绝大多数耳机都支持。 |
 | 歌曲 | 44.1 kHz 双声道 MP3，大部分音乐文件都是这种格式 |
 
+### 其他手环
+
+安装包中也包含下列手环的版本。它们都已在运行手环原版固件的模拟器中测试过：所有页面、配对、播放、用 AstroBox 传歌、重启和超长续航模式。**目前还没有人在真机上试过。**无线信号、屏幕和续航的实际表现，只有真机才能说明。
+
+| 手环 | 固件版本 |
+|---|---|
+| 小米手环 11、手环 11 NFC | **4.100.179** 或 **4.100.211** |
+| 小米手环 10 Pro | **3.101.043** |
+| 小米手环 9 Pro | **3.1.190** |
+
+以上都是 Canopus 支持的国行固件。在其他固件上，随环听不会启动。
+
 ## 安装
 
 1. 在 AstroBox 中安装 Canopus。在手环上切换到 **Canopus** 表盘，点按**安装 Canopus**。
@@ -137,4 +149,4 @@ cd BandTune
 | [plugin/astrobox/wit](plugin/astrobox/wit) 中的 AstroBox 插件接口 | [MIT](plugin/astrobox/LICENSE-AstroBox-Plugin-WIT) |
 | 插件使用的 crates.io 软件包：jpeg-decoder、png、wit-bindgen 及其依赖 | MIT、Apache-2.0 或 Zlib |
 
-许多代码借助 AI（Claude）编写，并在真机、模拟器和本仓库的测试中验证过。
+许多代码借助 AI（Claude）编写，并在手环 10 NFC 真机、模拟器和本仓库的测试中验证过。

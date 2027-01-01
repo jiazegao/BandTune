@@ -39,6 +39,22 @@ BandTune has nothing to do with Xiaomi or Apple. Use it at your own risk.
 | Headphones | Tested with AirPods Pro 2. Others should work if they take SBC with 44.1 kHz in stereo, which nearly all do. |
 | Songs | MP3 with 44.1 kHz and two channels, which is what most music files have |
 
+### Other bands
+
+The package also holds a build for each of these. All of them ran in an emulator with the band's own
+firmware: every page, pairing, music, songs from AstroBox, restarts and the battery saver. **Nobody has
+tried them on a real band yet.** How the radio, the screen and the battery behave there, only a real
+band can tell.
+
+| Band | Firmware |
+|---|---|
+| Xiaomi Smart Band 11 and 11 NFC | **4.100.179** or **4.100.211** |
+| Xiaomi Smart Band 10 Pro | **3.101.043** |
+| Xiaomi Smart Band 9 Pro | **3.1.190** |
+
+These are the firmwares for China that Canopus supports as well. On any other firmware BandTune does
+not start.
+
 ## Install it
 
 1. Install Canopus in AstroBox. On the band, go to the **Canopus** watch face and tap
@@ -152,7 +168,7 @@ To try a module that you built, open your band in AstroBox, go to its Canopus mo
 | [crates/band-player-core](crates/band-player-core) | songs, playlists, play order, and how the pages look |
 | [crates/band-upload](crates/band-upload) | the messages between plugin and band, and the band's side of them |
 | [crates/bluetooth-audio-core](crates/bluetooth-audio-core) | the Bluetooth protocols and the MP3 stream |
-| [crates/band10-firmware](crates/band10-firmware) | the functions of firmware 3.1.33 that it calls |
+| [crates/band-firmware](crates/band-firmware) | the functions of each firmware that it calls |
 | [crates/bluetooth-audio-device](crates/bluetooth-audio-device) | the module itself: puts the others to work on the band |
 | [plugin](plugin) | the AstroBox plugin |
 | [tests/firmware](tests/firmware) | runs the finished module against the firmware's own code on a PC |
@@ -176,5 +192,5 @@ connects the band to headphones for other apps. What has changed since December 
 | AstroBox's plugin interface in [plugin/astrobox/wit](plugin/astrobox/wit) | [MIT](plugin/astrobox/LICENSE-AstroBox-Plugin-WIT) |
 | Packages from crates.io in the plugin: jpeg-decoder, png, wit-bindgen and what they use | MIT, Apache-2.0 or Zlib |
 
-Much of the code was written with the help of AI (Claude). It was tested on a real band, in an
+Much of the code was written with the help of AI (Claude). It was tested on a real Band 10 NFC, in an
 emulator and with the tests in this repository.

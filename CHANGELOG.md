@@ -1,5 +1,20 @@
 # Changes
 
+## 1.2.0 (not released)
+
+- **More bands:** the Band 11 and 11 NFC, the Band 10 Pro and the Band 9 Pro, each with the firmwares
+  that the [readme](README.md#other-bands) names. They ran in an emulator, not yet on a real band.
+- Names of headphones can be longer now.
+
+新增手环 11、手环 11 NFC、手环 10 Pro 和手环 9 Pro 的版本，已在模拟器中测试，尚未在真机上验证。
+
+## 1.1.1
+
+- After the band's battery saver, BandTune said "Bluetooth is off" until the band was restarted. Now
+  it finds Bluetooth again by itself.
+
+退出手环的超长续航模式后，随环听不再一直显示“蓝牙已关闭”，无需重启手环即可重新连接耳机。
+
 ## 1.1.0
 
 The AstroBox plugin can do everything now that the pages on the band can set up. It has three new
