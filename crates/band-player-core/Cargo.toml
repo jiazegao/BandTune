@@ -1,0 +1,9 @@
+[package]
+name = "band-player-core"
+description = "The parts of the band's music player that need no firmware: library, player, screens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
