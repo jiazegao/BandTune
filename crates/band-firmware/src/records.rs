@@ -97,12 +97,23 @@ const ALIGNED_AVRCP_FEATURES: AlignedValue<3> = AlignedValue([0x09, 0x00, 0x01])
 
 pub unsafe fn sdp_builder_create(
     old_handle: u32,
-    _uuid: u16,
-    _version: u16,
+    uuid: u16,
+    version: u16,
     selector: u8,
-    _name: *const u8,
+    name: *const u8,
 ) -> *mut c_void {
-    // The firmware also has a builder, but it starts from the serial-port
+    if fw::SDP_BUILDER_CREATE != 0 {
+        return call!(
+            SDP_BUILDER_CREATE,
+            unsafe extern "C" fn(u32, u16, u16, u8, *const u8) -> *mut c_void,
+            old_handle,
+            uuid,
+            version,
+            selector,
+            name
+        );
+    }
+    // The Band 10 also has a builder, but it starts from the serial-port
     // template and keeps the length of values it replaces. The module supplies
     // every attribute, so start from an empty list as on the Band 11. The
     // list builder has a four-byte ownership prefix, followed by two words.

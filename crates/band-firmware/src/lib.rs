@@ -10,7 +10,7 @@
 //! without it then.
 //!
 //! The form follows `canopus-target-private` of Canopus (AGPL-3.0), and so does most of what is
-//! known about the Band 11.
+//! known about the newer bands.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(non_camel_case_types)]
@@ -35,16 +35,10 @@ mod band10;
 #[cfg(feature = "target-xiaomi-band-10-3-1-33")]
 use band10 as fw;
 
-#[cfg(any(
-    feature = "target-xiaomi-band-11-4-100-179",
-    feature = "target-xiaomi-band-11-4-100-211"
-))]
-mod band11;
-#[cfg(any(
-    feature = "target-xiaomi-band-11-4-100-179",
-    feature = "target-xiaomi-band-11-4-100-211"
-))]
-use band11 as fw;
+#[cfg(not(feature = "target-xiaomi-band-10-3-1-33"))]
+mod newer;
+#[cfg(not(feature = "target-xiaomi-band-10-3-1-33"))]
+use newer as fw;
 
 mod files;
 mod records;

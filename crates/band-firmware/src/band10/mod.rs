@@ -9,6 +9,11 @@ mod touch;
 pub use addresses::*;
 pub use touch::*;
 
+/// Only the Band 10 Pro has these two.
+pub(crate) const BT_ADAPTER_GET_INSTANCE: usize = 0;
+pub(crate) const SDP_BUILDER_CREATE: usize = 0;
+pub(crate) const TIMERS_HAVE_NAMES: bool = false;
+
 /// Discovery result of this firmware. The name comes before the class and the
 /// signal strength, unlike on the Band 10 Pro and Band 11.
 #[repr(C)]

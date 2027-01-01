@@ -45,6 +45,12 @@ pub struct PairRequestFilter {
 }
 
 pub unsafe fn bt_adapter_get_instance() -> *mut c_void {
+    if fw::BT_ADAPTER_GET_INSTANCE != 0 {
+        return call!(
+            BT_ADAPTER_GET_INSTANCE,
+            unsafe extern "C" fn() -> *mut c_void
+        );
+    }
     unsafe { core::ptr::read_volatile(fw::BT_SHARED_ADAPTER as *const *mut c_void) }
 }
 

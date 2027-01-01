@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 # The Canopus tool always asks for it, and for the feature of the target that it builds.
 device = []
 target-xiaomi-band-10-3-1-33 = ["band-firmware/target-xiaomi-band-10-3-1-33"]
+target-xiaomi-band-10-pro-3-101-043 = ["band-firmware/target-xiaomi-band-10-pro-3-101-043", "band-player-core/wide"]
 target-xiaomi-band-11-4-100-179 = ["band-firmware/target-xiaomi-band-11-4-100-179"]
 target-xiaomi-band-11-4-100-211 = ["band-firmware/target-xiaomi-band-11-4-100-211"]
 

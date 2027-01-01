@@ -8,5 +8,6 @@ license.workspace = true
 [features]
 # One for each firmware, with the name that Canopus has for it. Exactly one has to be chosen.
 target-xiaomi-band-10-3-1-33 = []
+target-xiaomi-band-10-pro-3-101-043 = []
 target-xiaomi-band-11-4-100-179 = []
 target-xiaomi-band-11-4-100-211 = []

@@ -140,11 +140,33 @@ pub unsafe fn bt_timer_add(
     event: u8,
     run: *mut c_void,
     argument: *mut c_void,
-    _tag: *const u8,
+    tag: *const u8,
     flags: u32,
 ) -> u32 {
     if owner.is_null() {
         return 0;
+    }
+    if fw::WORK_QUEUE == 0 && fw::TIMERS_HAVE_NAMES {
+        type Add = unsafe extern "C" fn(
+            *mut c_void,
+            u32,
+            u8,
+            *mut c_void,
+            *mut c_void,
+            *const u8,
+            u32,
+        ) -> u32;
+        return call!(
+            BT_TIMER_ADD,
+            Add,
+            owner,
+            delay_ms,
+            event,
+            run,
+            argument,
+            tag,
+            flags
+        );
     }
     if fw::WORK_QUEUE == 0 {
         return call!(

@@ -1,14 +1,15 @@
-//! What the player draws with: LVGL 9.1 inside the firmware of the Band 11.
+//! What the player draws with: LVGL 9.1 inside the firmware of the Band 11 and the Band 10 Pro.
 //!
-//! The names are those of the Band 10. Where this firmware has no function of the same kind, the
+//! The names are those of the Band 10. Where these firmwares have no function of the same kind, the
 //! widgets themselves are read: their first words are the class, the parent and a record with the
 //! list of children (word 0), how far the widget is scrolled (word 9) and how many children there
 //! are (the half-word at 48).
 
-use core::ffi::{c_char, c_void};
+use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering;
 
+pub use super::own::drawing::*;
 use super::{CLASSES, class_of_kind};
 use crate::{Kind, fw, in_ram};
 
@@ -62,10 +63,6 @@ functions! {
     fn set_long_mode(label: *mut Object, mode: u32) = SET_LONG_MODE;
     /// `lv_image_set_src`.
     fn set_image(image: *mut Object, path: *const u8) = SET_IMAGE;
-    /// Makes a font: the same three arguments as on the Band 10.
-    fn create_font(family: *const c_char, pixels: i32, style: i32) -> *mut c_void = CREATE_FONT;
-    /// Draws a widget with everything on it into a new picture, or answers NULL.
-    fn take_picture(object: *mut Object, format: u32) -> *mut c_void = TAKE_PICTURE;
 }
 
 /// `lv_obj_add_event_cb`.
@@ -87,15 +84,6 @@ pub unsafe fn listen(
         code,
         data
     );
-}
-
-/// Frees a picture, once the graphics chip has drawn everything that shows it.
-///
-/// # Safety
-/// Only on the UI task; `picture` must come from [`take_picture`].
-pub unsafe fn free_picture(picture: *mut c_void) {
-    call!(GPU_FINISH, unsafe extern "C" fn() -> i32);
-    call!(FREE_PICTURE, unsafe extern "C" fn(*mut c_void), picture)
 }
 
 /// The value of a property that counts now, whoever set it: for what the player sets, and for
@@ -195,35 +183,23 @@ pub unsafe fn scrolled(object: *mut Object) -> i32 {
     }
 }
 
-/// Brings a page back that is scrolled beyond its end. `lv_obj_scroll_to_y` stays inside.
-///
-/// # Safety
-/// Only on the UI task, with live objects.
-pub unsafe fn readjust_scroll(object: *mut Object, animated: u32) {
-    call!(
-        SCROLL_TO_Y,
-        unsafe extern "C" fn(*mut Object, i32, u32),
-        object,
-        scrolled(object),
-        animated
-    )
-}
-
 /// A new widget without the band's theme, which would give it a fill, a border and padding.
 ///
 /// # Safety
 /// Only on the UI task; `parent` must be alive.
 pub unsafe fn make(kind: Kind, parent: *mut Object) -> *mut Object {
-    // A related firmware reads options from a second argument, so there is always one.
-    type Create = unsafe extern "C" fn(*mut Object, *const c_void) -> *mut Object;
-    let none = core::ptr::null();
+    // The second argument leads to options, as on the Band 10: nothing in it leaves out the
+    // theme. Where a firmware does not read it, `strip` takes the theme off again.
+    type Create = unsafe extern "C" fn(*mut Object, *const u32) -> *mut Object;
+    static NO_THEME: u32 = 0;
+    let none = &raw const NO_THEME;
     let object = match kind {
         Kind::Plain => call!(CREATE_PLAIN, Create, parent, none),
         Kind::Label => call!(CREATE_LABEL, Create, parent, none),
         Kind::Image => call!(CREATE_IMAGE, Create, parent, none),
     };
     if !object.is_null() {
-        call!(REMOVE_STYLES, unsafe extern "C" fn(*mut Object), object);
+        unsafe { strip(object) };
         let class = unsafe { class_of(object) };
         CLASSES[kind as usize].store(class as u32, Ordering::Relaxed);
     }
@@ -277,20 +253,7 @@ pub unsafe fn title_of(record: *mut *mut Object, root: *mut Object) -> *mut Obje
 /// The Supervisor makes a new drawing each time that a page comes to the screen.
 pub const TITLE_EVERY_TIME: bool = true;
 
-/// The title is made of an icon and a label; the label is in the word at 0x38.
-///
-/// # Safety
-/// `title` must come from [`title_of`].
-pub unsafe fn set_title(title: *mut Object, text: *const u8) {
-    unsafe {
-        let label = title.cast::<*mut Object>().byte_add(0x38).read();
-        if is_widget(label) {
-            set_text(label, text);
-        }
-    }
-}
-
-/// Where a label keeps it is not known for this firmware.
+/// Where a label keeps it is not known for these firmwares.
 ///
 /// # Safety
 /// None is needed here.
@@ -313,13 +276,6 @@ pub unsafe fn shows(image: *mut Object, path: &[u8]) -> bool {
                 .all(|(at, letter)| text.add(at).read() == *letter)
             && text.add(path.len()).read() == 0
     })
-}
-
-/// Whether the screen is on, and not only the clock that is always there.
-pub fn is_lit() -> bool {
-    const ON: u8 = 2;
-    // SAFETY: a byte of the firmware's own data, there since it started.
-    unsafe { (fw::SCREEN_STATE as *const u8).read_volatile() == ON }
 }
 
 /// So that not every property is taken up alone.

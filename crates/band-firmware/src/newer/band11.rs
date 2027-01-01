@@ -1,54 +1,16 @@
-//! The Xiaomi Smart Band 11, with and without NFC.
-//!
-//! Most of this is from `band11.rs` in Canopus's `canopus-target-private` (AGPL-3.0). The player
-//! has never run on such a band.
+//! What only the Band 11 has, with and without NFC. Most of it is from `band11.rs` in Canopus's
+//! `canopus-target-private` (AGPL-3.0).
 
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
-#[cfg(feature = "target-xiaomi-band-11-4-100-179")]
-#[path = "v4_100_179.rs"]
-mod addresses;
-#[cfg(feature = "target-xiaomi-band-11-4-100-211")]
-#[path = "v4_100_211.rs"]
-mod addresses;
-pub mod screen;
-
-pub use addresses::*;
-
+/// Only the Band 10 Pro has these two.
+pub(crate) const BT_ADAPTER_GET_INSTANCE: usize = 0;
+pub(crate) const SDP_BUILDER_CREATE: usize = 0;
+pub(crate) const TIMERS_HAVE_NAMES: bool = false;
 /// The large memory. It holds the heap.
 pub(crate) const PSRAM: core::ops::Range<usize> = 0x3C00_0000..0x3D00_0000;
-
-/// What a search has found. The name follows right after it.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct DiscoveryResult {
-    pub address: [u8; 6],
-    pub rssi: i8,
-    pub reserved: u8,
-    pub class_of_device: u32,
-}
-const _: () = {
-    assert!(core::mem::offset_of!(DiscoveryResult, rssi) == 6);
-    assert!(core::mem::offset_of!(DiscoveryResult, class_of_device) == 8);
-    assert!(core::mem::size_of::<DiscoveryResult>() == 12);
-};
-
-/// The advertised name. `capacity` is the size of the whole record as the caller knows it.
-pub unsafe fn discovery_name<'a>(result: *const DiscoveryResult, capacity: usize) -> &'a [u8] {
-    let header = core::mem::size_of::<DiscoveryResult>();
-    if result.is_null() || capacity <= header {
-        return &[];
-    }
-    let name = unsafe { result.cast::<u8>().add(header) };
-    let mut length = 0;
-    while length < capacity - header && unsafe { *name.add(length) } != 0 {
-        length += 1;
-    }
-    unsafe { core::slice::from_raw_parts(name, length) }
-}
 
 // ---- requests to the Bluetooth service ----
 //
@@ -171,22 +133,6 @@ pub unsafe fn bt_remove_bond(address: *const u8, transport: u32) -> i32 {
     unsafe { about(REQUEST_UNPAIR, address, transport) }
 }
 
-// The numbers of the requests for the devices that the band is paired with, their names and their
-// kinds are not known for this band. The player then offers only those it has paired itself.
-pub unsafe fn bt_bonded_devices(_out: &mut [[u8; 6]]) -> Option<usize> {
-    None
-}
-pub unsafe fn bt_device_class(_address: &[u8; 6]) -> u32 {
-    0
-}
-pub unsafe fn bt_device_name(_address: &[u8; 6], _out: &mut [u8]) -> usize {
-    0
-}
-/// The address of the phone that the band belongs to. Where it is, is not known for this band.
-pub unsafe fn bt_bound_phone() -> [u8; 6] {
-    [0; 6]
-}
-
 /// This band accepts other devices by itself, so its own callback stays as it is.
 pub unsafe fn bt_install_pair_request_filter(
     _replacement: PairRequestCallback,
@@ -221,12 +167,6 @@ pub unsafe fn bt_buffer_new(length: u16, headroom: u16) -> *mut StockBuffer {
     }
 }
 
-/// The word that holds the receive handler. On this band it has a fixed place.
-pub(crate) unsafe fn gap_receive_cell() -> Option<*mut u32> {
-    let cell = GAP_HOST_RECEIVE_SLOT as *mut u32;
-    (unsafe { cell.read_volatile() } != 0).then_some(cell)
-}
-
 /// The largest free piece of the heap that pictures of cards come from. Asking this band for more
 /// than that does not fail: it restarts the band.
 pub fn lvgl_free_picture_memory() -> u32 {
@@ -245,33 +185,88 @@ pub fn lvgl_free_picture_memory() -> u32 {
     info[3]
 }
 
-// ---- the touch chip ----
-//
-// The Band 10 waits up to a second for its touch chip. Whether this band does is not known, so
-// everything is left alone here.
+/// How this band does what each band does in its own way.
+pub(crate) mod drawing {
+    use core::ffi::{c_char, c_void};
 
-/// See the Band 10: there something ends long waits for the touch chip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TouchReport {
-    pub guarded: bool,
-    pub held: u32,
-    pub ended: u32,
-    pub who: u8,
-    pub longest_ms: u32,
-}
-pub fn touch_report() -> TouchReport {
-    TouchReport::default()
-}
-pub fn touch_report_anew() {}
-/// # Safety
-/// None is needed here.
-pub unsafe fn touch_guard() -> bool {
-    false
-}
+    use super::super::screen::{Object, is_widget, scrolled, set_text};
+    use crate::fw;
 
-/// Widget classes as [`screen::make`] has seen them, 0 until then.
-static CLASSES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    /// Takes the band's theme off a new widget.
+    ///
+    /// # Safety
+    /// Only on the UI task, with live objects.
+    pub unsafe fn strip(object: *mut Object) {
+        call!(REMOVE_STYLES, unsafe extern "C" fn(*mut Object), object)
+    }
 
-fn class_of_kind(kind: Kind) -> usize {
-    CLASSES[kind as usize].load(Ordering::Relaxed) as usize
+    /// Makes a font: the same three arguments as on the Band 10.
+    ///
+    /// # Safety
+    /// Only on the UI task.
+    pub unsafe fn create_font(family: *const c_char, pixels: i32, style: i32) -> *mut c_void {
+        call!(
+            CREATE_FONT,
+            unsafe extern "C" fn(*const c_char, i32, i32) -> *mut c_void,
+            family,
+            pixels,
+            style
+        )
+    }
+
+    /// Draws a widget with everything on it into a new picture, or answers NULL.
+    ///
+    /// # Safety
+    /// Only on the UI task, with live objects.
+    pub unsafe fn take_picture(object: *mut Object, format: u32) -> *mut c_void {
+        call!(
+            TAKE_PICTURE,
+            unsafe extern "C" fn(*mut Object, u32) -> *mut c_void,
+            object,
+            format
+        )
+    }
+
+    /// Frees a picture, once the graphics chip has drawn everything that shows it.
+    ///
+    /// # Safety
+    /// Only on the UI task; `picture` must come from [`take_picture`].
+    pub unsafe fn free_picture(picture: *mut c_void) {
+        call!(GPU_FINISH, unsafe extern "C" fn() -> i32);
+        call!(FREE_PICTURE, unsafe extern "C" fn(*mut c_void), picture)
+    }
+
+    /// Brings a page back that is scrolled beyond its end. `lv_obj_scroll_to_y` stays inside.
+    ///
+    /// # Safety
+    /// Only on the UI task, with live objects.
+    pub unsafe fn readjust_scroll(object: *mut Object, animated: u32) {
+        call!(
+            SCROLL_TO_Y,
+            unsafe extern "C" fn(*mut Object, i32, u32),
+            object,
+            scrolled(object),
+            animated
+        )
+    }
+
+    /// The title is made of an icon and a label; the label is in the word at 0x38.
+    ///
+    /// # Safety
+    /// `title` must come from [`title_of`].
+    pub unsafe fn set_title(title: *mut Object, text: *const u8) {
+        unsafe {
+            let label = title.cast::<*mut Object>().byte_add(0x38).read();
+            if is_widget(label) {
+                set_text(label, text);
+            }
+        }
+    }
+
+    /// Whether the screen is on, and not only the clock that is always there.
+    pub fn is_lit() -> bool {
+        const ON: u8 = 2;
+        // SAFETY: a byte of the firmware's own data, there since it started.
+        unsafe { (fw::SCREEN_STATE as *const u8).read_volatile() == ON }
+    }
 }

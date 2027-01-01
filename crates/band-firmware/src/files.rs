@@ -207,3 +207,26 @@ unsafe fn statfs() -> Result<u64, i32> {
     }
     Ok(info.available.min(info.blocks) * u64::from(info.block))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::free_in;
+
+    /// As `df` of firmware 3.1.33 writes it.
+    const TEXT: &[u8] = b"  Block    Number\n  Size     Blocks       Used   Available Mounted on\n     0          0          0           0 /bin\n  2048      65536      41214       24322 /system\n  2048     196608      27648      168960 /data\n   512       1000        900         100 /data/sub\n";
+
+    #[test]
+    fn finds_the_free_bytes_of_a_file_system() {
+        assert_eq!(free_in(TEXT, b"/data"), Some(168_960 * 2048));
+        assert_eq!(free_in(TEXT, b"/system"), Some(24_322 * 2048));
+        assert_eq!(free_in(TEXT, b"/bin"), Some(0));
+        assert_eq!(free_in(TEXT, b"/dat"), None);
+        assert_eq!(free_in(b"", b"/data"), None);
+        // Only a part of the file was read.
+        assert_eq!(free_in(&TEXT[..TEXT.len() - 60], b"/data"), None);
+        // Never more than there are.
+        assert_eq!(free_in(b"1024 10 0 4000000000 /data", b"/data"), Some(10 * 1024));
+        assert_eq!(free_in(b"1024 x 0 5 /data", b"/data"), None);
+        assert_eq!(free_in(b"99999999999999999999 1 0 1 /data", b"/data"), None);
+    }
+}
