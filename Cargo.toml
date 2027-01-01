@@ -3,14 +3,26 @@ resolver = "2"
 members = [
     "crates/bluetooth-audio-core",
     "crates/bluetooth-audio-device",
+    "crates/band-player-core",
+    "crates/band-upload",
+    "crates/band10-firmware",
+    "plugin/phone",
+    "plugin/astrobox",
+]
+# `cargo test` runs on a PC. The module can only be built for the band, and the
+# plugin itself only for AstroBox.
+default-members = [
+    "crates/bluetooth-audio-core",
+    "crates/band-player-core",
+    "crates/band-upload",
+    "plugin/phone",
 ]
 exclude = ["third_party/nanomp3"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-license = "AGPL-3.0"
-rust-version = "1.85"
+license = "AGPL-3.0-only"
 
 [profile.dev]
 panic = "abort"
@@ -27,3 +39,9 @@ strip = "debuginfo"
 # firmware heartbeat, so optimize only the decoder for throughput.
 [profile.release.package.nanomp3]
 opt-level = 3
+
+# The AstroBox plugin has room enough, and covers should be ready quickly.
+[profile.plugin]
+inherits = "release"
+opt-level = 3
+strip = true

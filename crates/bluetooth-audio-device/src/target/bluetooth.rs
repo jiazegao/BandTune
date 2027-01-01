@@ -3,11 +3,12 @@
 
 use core::sync::atomic::Ordering;
 
-use canopus_target_private::*;
+use band10_firmware::*;
 
 use canopus_bluetooth_audio_core::{
     Address, BondPreparation, DeviceName, DiscoveredDevice, Platform,
 };
+use canopus_bluetooth_audio_core::{BondState, Peer, discovery::DEVICE_NAME_CAPACITY};
 
 use super::runtime::*;
 use super::transport;
@@ -87,7 +88,11 @@ impl Platform for DevicePlatform {
             r.scan_start_timeout
                 .store(u32::from(timeout_seconds), Ordering::Release);
             r.scan_start_attempts.store(0, Ordering::Release);
-            arm_scan_start_retry()?;
+            if let Err(error) = arm_scan_start_retry() {
+                // Nobody will start it: with Bluetooth off there are no timers.
+                r.scan_start_timeout.store(0, Ordering::Release);
+                return Err(error);
+            }
             return Ok(());
         }
         start_discovery_immediate(timeout_seconds)
@@ -138,14 +143,6 @@ impl Platform for DevicePlatform {
 
     fn disconnect_avdtp(&mut self, _address: Address) -> Result<(), i32> {
         transport::disconnect()
-    }
-
-    fn play_test_tone(&mut self) -> Result<(), i32> {
-        // The tone needs the AVDTP source, which lives in the core lock, not
-        // on the platform. The UI action handler drives it directly via
-        // `transport::play_tone` under `with_core`; this seam is unreachable
-        // on device and only exercised by host fakes.
-        Err(ERRNO_ENOSYS)
     }
 }
 
@@ -293,6 +290,10 @@ fn prepare_target_bond(address: Address, force_pair: bool) -> Result<BondPrepara
         r.last_error.store(ERRNO_EBUSY, Ordering::Release);
         return Err(ERRNO_EBUSY);
     }
+    // An old connection was cleared away only after Bluetooth came back.
+    if forget_ready_without_records() {
+        let _ = transport::schedule_initialize_if_ready();
+    }
     if r.transport_state.load(Ordering::Acquire) != TRANSPORT_READY
         || r.media_state.load(Ordering::Acquire) != MEDIA_IDLE
         || !flag(FLAG_ADAPTER_REGISTERED)
@@ -352,6 +353,44 @@ fn prepare_target_bond(address: Address, force_pair: bool) -> Result<BondPrepara
 
 pub fn adapter_is_on() -> bool {
     flag(FLAG_ADAPTER_ON)
+}
+
+/// The headphones that the band was paired with last, from its own list. The band keeps them
+/// whatever happens to the player, and with them the key: nobody has to pair again. `Err` if it
+/// could not be asked. Not from a callback of the Bluetooth service, which brings the answers.
+pub fn paired_headphones() -> Result<Option<Peer>, ()> {
+    /// The major class of everything that is made for sound. Phones only say that they have some.
+    const AUDIO: u32 = 4;
+    let mut devices = [[0; 6]; 6];
+    let count = unsafe { bt_bonded_devices(&mut devices) }.ok_or(())?;
+    let phone = unsafe { bt_bound_phone() };
+    Ok(devices[..count].iter().rev().find_map(|address| {
+        let class_of_device = unsafe { bt_device_class(address) };
+        let mut name = [0; DEVICE_NAME_CAPACITY];
+        let length = unsafe { bt_device_name(address, &mut name) };
+        let name = match (class_of_device, &name[..length]) {
+            _ if *address == phone => return None,
+            // Nobody knows what this is, not even its name.
+            (0, []) => return None,
+            // Phones and computers call the band and tell it what they are. The band called this one.
+            (0, name) => name,
+            (class, _) if class >> 8 & 0x1f != AUDIO => return None,
+            (_, []) => &[],
+            (_, name) => name,
+        };
+        Some(Peer {
+            address: Address(*address),
+            name: DeviceName::from_bytes(name),
+            class_of_device,
+            bond: BondState::Bonded,
+            ..Peer::default()
+        })
+    }))
+}
+
+/// The band is not paired with these headphones any more. Whether it was does not matter.
+pub fn forget(address: [u8; 6]) {
+    unsafe { bt_remove_bond(address.as_ptr(), CLASSIC_TRANSPORT) };
 }
 
 /// Registers the adapter client and publishes the persistent callback table.
@@ -620,12 +659,28 @@ const CORE_EVENT_BOND_FAILED: u8 = 4;
 const CORE_EVENT_REMOVE_FAILED: u8 = 5;
 const CORE_EVENT_QUEUE: u8 = 10;
 const DISCOVERY_EVENT_QUEUE: u8 = 12;
+/// How often a deferred event is tried again, 5 ms apart. The page holds the
+/// core while it waits for the Bluetooth service, and the event it is waiting
+/// for often arrives in just that moment. Dropping it would leave the
+/// controller waiting for good, for example for the end of a search.
+const DEFERRED_ATTEMPTS: u8 = 200;
+
+/// Hands a deferred event back to the owner's timer. False once it has been
+/// tried often enough; the caller still owns the event then.
+fn try_again(run: QueueWork, queue: u8, attempts: &mut u8, event: *mut core::ffi::c_void) -> bool {
+    if *attempts >= DEFERRED_ATTEMPTS {
+        return false;
+    }
+    *attempts += 1;
+    transport::queue_audio_retry(run, queue, event)
+}
 
 #[repr(C)]
 struct DeferredDiscoveryEvent {
     generation: u32,
     scan_epoch: u32,
     device: DiscoveredDevice,
+    attempts: u8,
 }
 
 fn enqueue_discovery_event(event: *mut DeferredDiscoveryEvent) -> bool {
@@ -657,6 +712,7 @@ fn defer_discovery(device: DiscoveredDevice) {
             generation: runtime().generation,
             scan_epoch: runtime().scan_epoch.load(Ordering::Acquire),
             device,
+            attempts: 0,
         });
     }
     if !enqueue_discovery_event(event) {
@@ -683,6 +739,15 @@ extern "C" fn deferred_discovery_work(
     }
     let device = unsafe { (*event).device };
     if try_with_core(|core| core.controller.discovery_result(device)).is_none() {
+        let attempts = unsafe { &mut (*event).attempts };
+        if try_again(
+            deferred_discovery_work,
+            DISCOVERY_EVENT_QUEUE,
+            attempts,
+            argument,
+        ) {
+            return 0;
+        }
         runtime().last_error.store(ERRNO_EBUSY, Ordering::Release);
     }
     unsafe { bt_free(argument) };
@@ -694,7 +759,7 @@ struct DeferredCoreEvent {
     generation: u32,
     address: [u8; 6],
     kind: u8,
-    reserved: u8,
+    attempts: u8,
 }
 
 fn apply_core_event(core: &mut Core, kind: u8, address: [u8; 6]) {
@@ -731,7 +796,7 @@ fn queue_core_event(kind: u8, address: [u8; 6]) -> bool {
             generation: runtime().generation,
             address,
             kind,
-            reserved: 0,
+            attempts: 0,
         });
     }
     unsafe {
@@ -770,6 +835,10 @@ extern "C" fn deferred_core_work(
     let kind = event.kind;
     let address = event.address;
     if try_with_core(|core| apply_core_event(core, kind, address)).is_none() {
+        let attempts = unsafe { &mut (*argument.cast::<DeferredCoreEvent>()).attempts };
+        if try_again(deferred_core_work, CORE_EVENT_QUEUE, attempts, argument) {
+            return 0;
+        }
         runtime().last_error.store(ERRNO_EBUSY, Ordering::Release);
     }
     unsafe { bt_free(argument) };
@@ -780,11 +849,53 @@ extern "C" fn deferred_core_work(
 // Adapter callbacks (firmware -> module). No LVX is ever touched here.
 // ---------------------------------------------------------------------------
 
+/// READY promises that our service records are there.
+fn forget_ready_without_records() -> bool {
+    let r = runtime();
+    r.sdp_registered.load(Ordering::Acquire) == 0
+        && r.transport_state
+            .compare_exchange(
+                TRANSPORT_READY,
+                TRANSPORT_DORMANT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+}
+
+/// Switching Bluetooth off drops our timers and requests without a word
+/// (firmware 0x0c3b30e0), so nothing of ours is under way in the new stack.
+fn stack_is_new() {
+    let r = runtime();
+    let _ = r.transport_state.compare_exchange(
+        TRANSPORT_CONNECTING,
+        TRANSPORT_FAILED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    // Our service records went with the old stack (firmware 0x0c3cdd88 frees
+    // them all). DORMANT has them registered again, as at the first start.
+    {
+        r.sdp_registered.store(0, Ordering::Release);
+        forget_ready_without_records();
+    }
+    // A search that was asked for while Bluetooth was off still starts.
+    if r.scan_start_timeout.load(Ordering::Acquire) == 0 {
+        unsafe { on_discovery_state(core::ptr::null_mut(), DISCOVERY_STOPPED) };
+    }
+    super::audio_stream::forget_wake();
+    transport::look_at_waiting();
+    super::playback::owner_is_new();
+}
+
 unsafe extern "C" fn on_adapter_state(_cookie: *mut core::ffi::c_void, state: i32) {
     let r = runtime();
     r.callback_count.fetch_add(1, Ordering::Relaxed);
     r.adapter_state.store(state, Ordering::Release);
     if state == ADAPTER_STATE_ON {
+        if !flag(FLAG_ADAPTER_ON) {
+            stack_is_new();
+        }
         flag_set(FLAG_ADAPTER_ON, 0);
         // Bluetooth power-on reconstructs the writable GAP transport vtable.
         // Reassert the compare-before-write hook before owner-thread work and
@@ -824,6 +935,9 @@ unsafe extern "C" fn on_adapter_state(_cookie: *mut core::ffi::c_void, state: i3
 unsafe extern "C" fn on_discovery_state(_cookie: *mut core::ffi::c_void, state: i32) {
     let r = runtime();
     r.callback_count.fetch_add(1, Ordering::Relaxed);
+    if state != DISCOVERY_STOPPED && !flag(FLAG_ADAPTER_ON) {
+        return; // Late news: that search ended when Bluetooth was switched off.
+    }
     r.discovery_state.store(state, Ordering::Release);
     if state == DISCOVERY_STOPPED {
         r.scan_stop_pending.swap(0, Ordering::AcqRel);

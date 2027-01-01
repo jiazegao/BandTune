@@ -13,10 +13,11 @@ pub mod media;
 pub mod model;
 pub mod mp3;
 pub mod peer;
-mod sbc_tone_frames;
-pub mod ui;
+mod sbc;
+/// Highest bitpool of the codec profile this module encodes.
+pub use sbc::MAX_BITPOOL as MAX_SBC_BITPOOL;
 
 pub use address::{Address, AddressText};
 pub use controller::{BondPreparation, Controller, Platform};
-pub use discovery::{DISCOVERY_CAPACITY, DeviceName, DiscoveredDevice, DiscoveryTable};
+pub use discovery::{DISCOVERY_CAPACITY, DeviceName, DiscoveredDevice, DiscoveryTable, device_key};
 pub use model::*;

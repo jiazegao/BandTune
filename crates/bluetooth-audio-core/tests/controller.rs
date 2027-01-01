@@ -56,10 +56,6 @@ impl Platform for Fake {
             Ok(())
         }
     }
-    fn play_test_tone(&mut self) -> Result<(), Self::Error> {
-        self.push(7);
-        Ok(())
-    }
 }
 fn result() -> DiscoveredDevice {
     DiscoveredDevice {
@@ -178,4 +174,26 @@ fn stale_bond_callback_is_ignored() {
     c.select(0).unwrap();
     c.bond_complete(Address::new([9; 6]), true).unwrap();
     assert_eq!(c.platform().len, 2);
+}
+
+#[test]
+fn headphones_that_never_answer_can_be_tried_again() {
+    let mut c = Controller::new(Fake {
+        bonded: true,
+        ..Default::default()
+    });
+    let peer = Peer {
+        address: result().address,
+        ..Peer::default()
+    };
+    c.model.remembered = Some(peer);
+    c.reconnect().unwrap();
+    assert_eq!(c.model.connection, ConnectionState::Connecting);
+    // Another device's channel closing says nothing about this attempt.
+    c.disconnected(Address::new([9; 6]));
+    assert_eq!(c.model.connection, ConnectionState::Connecting);
+    c.disconnected(peer.address);
+    assert_eq!(c.model.connection, ConnectionState::Failed);
+    c.reconnect().unwrap();
+    assert_eq!(c.model.connection, ConnectionState::Connecting);
 }

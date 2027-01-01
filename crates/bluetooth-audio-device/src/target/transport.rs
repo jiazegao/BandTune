@@ -8,9 +8,9 @@
 //! Firmware callbacks and timer-dispatched actions enter the core through
 //! [`try_with_core`]. No transport function ever re-locks.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use canopus_target_private::*;
+use band10_firmware::*;
 
 use canopus_bluetooth_audio_core::{
     Address, StreamState,
@@ -20,15 +20,15 @@ use canopus_bluetooth_audio_core::{
 };
 
 use super::runtime::*;
-use super::{audio_device, audio_stream, bluetooth, volume_store};
+use super::{audio_stream, bluetooth, input, volume_store};
 
-const MEDIA_TIMER_EVENT: u8 = 9;
-const MEDIA_TIMER_TAG: &[u8] = b"A2DPM\0";
 const DISCONNECT_TIMER_EVENT: u8 = 11;
-const TONE_TIMER_EVENT: u8 = 12;
 const CALLBACK_RETRY_TAG: &[u8] = b"A2DPR\0";
 const CALLBACK_RETRY_DELAY_MS: u32 = 5;
 const SIGNALING_CONNECT_RETRY_EVENT: u8 = 13;
+const WAITING_EVENT: u8 = 16;
+const VOLUME_EVENT: u8 = 17;
+const PAUSE_EVENT: u8 = 18;
 const SIGNALING_CONNECT_RETRY_TAG: &[u8] = b"A2DPQ\0";
 const SIGNALING_CONNECT_RETRY_DELAY_MS: u32 = 800;
 /// Bounded owner-timer retries for the AVDTP signaling connect. Some sinks
@@ -43,13 +43,6 @@ const SIGNALING_CONNECT_MAX_ATTEMPTS: u32 = 8;
 /// negotiate an 895-byte MTU), so every air hiccup surfaced as audible
 /// stutter; four absorb roughly 100 ms of delivery jitter.
 const MAX_MEDIA_TX_OUTSTANDING: u32 = 4;
-
-#[repr(C)]
-struct MediaRetryToken {
-    generation: u32,
-    event: u32,
-    argument: *mut core::ffi::c_void,
-}
 
 // ---------------------------------------------------------------------------
 // SDP registration
@@ -784,6 +777,16 @@ fn return_media_flow_credit() {
     }
 }
 
+/// The radio chip took no packet for this long, and the headphones have little music left.
+const RADIO_STALL_MS: u32 = 120;
+const LITTLE_LEFT_MS: u32 = 250;
+static RADIO_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the radio got stuck since the last call.
+pub fn radio_stalled() -> bool {
+    RADIO_STALLED.swap(false, Ordering::AcqRel)
+}
+
 fn release_media_flow_credit() {
     let r = runtime();
     let mut outstanding = r.media_tx_outstanding.load(Ordering::Acquire);
@@ -796,6 +799,11 @@ fn release_media_flow_credit() {
         ) {
             Ok(_) => {
                 r.media_packets_completed.fetch_add(1, Ordering::Relaxed);
+                if media_flow_idle_ms().is_some_and(|idle| idle >= RADIO_STALL_MS)
+                    && audio_stream::ready_ms() < LITTLE_LEFT_MS
+                {
+                    RADIO_STALLED.store(true, Ordering::Release);
+                }
                 break;
             }
             Err(current) => outstanding = current,
@@ -803,6 +811,221 @@ fn release_media_flow_credit() {
     }
     r.media_flow_reclaim_streak.store(0, Ordering::Release);
     mark_media_flow_progress();
+}
+
+// ---------------------------------------------------------------------------
+// What the radio does with the packets
+// ---------------------------------------------------------------------------
+//
+// The receipt for a packet comes as soon as the radio chip has taken it. The chip keeps a queue
+// of its own, so a pause on the air stays unseen until that is full. The band's Bluetooth
+// program counts what the chip still holds; that is where the pauses show.
+
+/// The headphones' radio link, as every receipt names it.
+static AIR_LINK: AtomicU32 = AtomicU32::new(0);
+/// How many packets were handed over for them, and how many the chip has taken.
+static AIR_HANDED: AtomicU32 = AtomicU32::new(0);
+static AIR_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// How many of those had been sent off when the chip was last seen to move on, and when that was.
+/// No time: it holds nothing, or nobody has looked yet.
+static AIR_DONE: AtomicU32 = AtomicU32::new(0);
+static AIR_SINCE_MS: AtomicU32 = AtomicU32::new(0);
+/// When it was last looked at.
+static AIR_SEEN_MS: AtomicU32 = AtomicU32::new(0);
+/// The Bluetooth owner stood still: since when, and how many packets had been handed over by then.
+/// What it learns about those afterwards may have happened right after that began.
+static AIR_STILL_MS: AtomicU32 = AtomicU32::new(0);
+static AIR_OLD: AtomicU32 = AtomicU32::new(0);
+/// When the headphones last got a packet, or a while earlier if nobody can tell.
+static AIR_LAST_MS: AtomicU32 = AtomicU32::new(0);
+static AIR_LONGEST_MS: AtomicU32 = AtomicU32::new(0);
+/// Whether the chip's count could be read.
+static AIR_COUNTED: AtomicBool = AtomicBool::new(false);
+/// If not, the most that it may hold: what it has taken since it must have been empty. And when
+/// it took the last one.
+static AIR_GUESS: AtomicU32 = AtomicU32::new(0);
+static AIR_RECEIPT_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Since when there has been no receipt although a packet was handed over; 0: there is none
+/// that waits for one. Unlike the credits, this outlives packets that were written off.
+static NO_RECEIPT_SINCE_MS: AtomicU32 = AtomicU32::new(0);
+/// Nothing has left for the headphones for so long that they may have fallen asleep.
+static AIR_TOO_LONG: AtomicBool = AtomicBool::new(false);
+/// How many packets the chip has room for, as in the emulator, and how long those last.
+const CHIP_ROOM: u32 = 8;
+const CHIP_QUEUE_MS: u32 = 120;
+/// So many packets can wait for the chip and lie in it, with those that were written off.
+const MOST_WAITING: u32 =
+    CHIP_ROOM + MAX_MEDIA_TX_OUTSTANDING * (2 + MAX_MEDIA_FLOW_RECLAIM_STREAK);
+/// Headphones hold no more than this.
+const PLAYED_MS: u32 = 1_500;
+/// While music flows, or waits for the radio, somebody looks more often than this.
+const STILL_MS: u32 = 40;
+
+fn chip_holds() -> Option<u16> {
+    bt_packets_in_radio(AIR_LINK.load(Ordering::Acquire) as u16)
+}
+
+/// The media packets that have not been sent off yet: those that wait for the chip, and those
+/// inside it. Only from the Bluetooth owner.
+pub(super) fn packets_here() -> u32 {
+    runtime().media_tx_outstanding.load(Ordering::Acquire) + chip_holds().map_or(0, u32::from)
+}
+
+/// The chip has sent all it got, or nobody can tell.
+pub(super) fn chip_is_empty() -> bool {
+    chip_holds().is_none_or(|held| held == 0)
+}
+
+/// The same as of the last look. From any task. After the last song nobody looks any more, and
+/// where the chip cannot be asked nobody knows.
+pub(super) fn packets_waiting() -> u32 {
+    let seen = AIR_SEEN_MS.load(Ordering::Acquire);
+    let looked = audio_stream::monotonic_ms().is_some_and(|now| now.wrapping_sub(seen) < 100);
+    if !looked || !AIR_COUNTED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let done = AIR_DONE.load(Ordering::Acquire);
+    let waiting = AIR_HANDED.load(Ordering::Acquire).wrapping_sub(done);
+    if waiting <= MOST_WAITING { waiting } else { 0 }
+}
+
+/// Looks whether the chip has moved on. With every receipt, with every packet that is due, and
+/// every now and then while the chip takes none.
+pub(super) fn watch_air() {
+    let Some(now) = audio_stream::monotonic_ms() else {
+        return;
+    };
+    let counted = chip_holds();
+    AIR_COUNTED.fetch_or(counted.is_some(), Ordering::AcqRel);
+    let held = counted.map_or_else(|| AIR_GUESS.load(Ordering::Acquire), u32::from);
+    let done = AIR_TAKEN.load(Ordering::Acquire).wrapping_sub(held);
+    let seen = AIR_SEEN_MS.swap(now, Ordering::AcqRel);
+    let unseen = now.wrapping_sub(seen);
+    let mut since = AIR_SINCE_MS.load(Ordering::Acquire);
+    if unseen >= STILL_MS {
+        AIR_STILL_MS.store(seen, Ordering::Release);
+        AIR_OLD.store(AIR_HANDED.load(Ordering::Acquire), Ordering::Release);
+        if since != 0 {
+            // That was the band, or at least nobody knows that it was the radio.
+            since = since.wrapping_add(unseen).max(1);
+            AIR_SINCE_MS.store(since, Ordering::Release);
+        }
+    }
+    if since != 0 && counted.is_some() {
+        AIR_LONGEST_MS.fetch_max(now.wrapping_sub(since), Ordering::AcqRel);
+    }
+    // The headphones do not care whether the band or the radio kept the packets from them, or
+    // first the one and then the other.
+    let last = AIR_LAST_MS.load(Ordering::Acquire);
+    note_silence(now.wrapping_sub(last));
+    // A packet that carries no music has no receipt here. It only makes `done` look smaller.
+    let later = |one: u32, other: u32| one.wrapping_sub(other) as i32 > 0;
+    let moved = later(done, AIR_DONE.load(Ordering::Acquire));
+    if moved {
+        let still = AIR_STILL_MS.load(Ordering::Acquire);
+        let left = if later(done, AIR_OLD.load(Ordering::Acquire)) {
+            now
+        } else if later(still, last) {
+            still
+        } else {
+            last
+        };
+        AIR_LAST_MS.store(left, Ordering::Release);
+    }
+    if held == 0 || since == 0 || moved {
+        AIR_DONE.store(done, Ordering::Release);
+        let since = if held == 0 { 0 } else { now.max(1) };
+        AIR_SINCE_MS.store(since, Ordering::Release);
+    }
+}
+
+fn note_silence(pause_ms: u32) {
+    if pause_ms >= media::PacketClock::ASLEEP_MS {
+        AIR_TOO_LONG.store(true, Ordering::Release);
+    }
+}
+
+/// A packet is on its way to the chip.
+fn chip_gets_one() {
+    AIR_HANDED.fetch_add(1, Ordering::AcqRel);
+    let now = audio_stream::monotonic_ms().unwrap_or(0).max(1);
+    let idle_ms = now.wrapping_sub(AIR_RECEIPT_MS.load(Ordering::Acquire));
+    let first = NO_RECEIPT_SINCE_MS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+    if first.is_ok() && idle_ms >= CHIP_QUEUE_MS {
+        AIR_GUESS.store(0, Ordering::Release);
+    }
+}
+
+/// The chip has taken a packet. How long it took none tells something, too, where its own
+/// count cannot be read.
+fn chip_took_one(link: u16) {
+    AIR_LINK.store(link.into(), Ordering::Release);
+    AIR_TAKEN.fetch_add(1, Ordering::AcqRel);
+    let guess = AIR_GUESS.load(Ordering::Acquire) + 1;
+    AIR_GUESS.store(guess.min(CHIP_ROOM), Ordering::Release);
+    watch_air();
+    let since = NO_RECEIPT_SINCE_MS.swap(0, Ordering::AcqRel);
+    let Some(now) = audio_stream::monotonic_ms() else {
+        return;
+    };
+    AIR_RECEIPT_MS.store(now, Ordering::Release);
+    if since == 0 {
+        return;
+    }
+    if chip_holds().is_none() {
+        note_silence(now.wrapping_sub(since) + CHIP_QUEUE_MS);
+    }
+    if runtime().media_tx_outstanding.load(Ordering::Acquire) > 1 {
+        NO_RECEIPT_SINCE_MS.store(now.max(1), Ordering::Release);
+    }
+}
+
+/// Whether the headphones got nothing for too long since the stream was started, however much
+/// music they still held.
+pub(super) fn may_be_asleep() -> bool {
+    AIR_TOO_LONG.load(Ordering::Acquire)
+}
+
+/// The chip has something for the headphones and sends nothing. They play on with what they hold,
+/// and do not hear of a pause before that is over. After [`PLAYED_MS`] they have played it all.
+pub(super) fn radio_is_stuck() -> bool {
+    let Some(now) = audio_stream::monotonic_ms() else {
+        return false;
+    };
+    let stuck = |since: u32| since != 0 && (STILL_MS..PLAYED_MS).contains(&now.wrapping_sub(since));
+    stuck(NO_RECEIPT_SINCE_MS.load(Ordering::Acquire))
+        || AIR_COUNTED.load(Ordering::Acquire) && stuck(AIR_SINCE_MS.load(Ordering::Acquire))
+}
+
+/// The longest time that the radio chip had music for the headphones and sent none of it. None:
+/// its count cannot be read.
+pub fn longest_air_pause_ms() -> Option<u32> {
+    AIR_COUNTED
+        .load(Ordering::Acquire)
+        .then(|| AIR_LONGEST_MS.load(Ordering::Acquire))
+}
+
+/// The stream begins. What the chip did before is no pause in it.
+pub(super) fn air_anew() {
+    let now = audio_stream::monotonic_ms().unwrap_or(0);
+    AIR_LAST_MS.store(now, Ordering::Release);
+    AIR_SEEN_MS.store(now, Ordering::Release);
+    AIR_SINCE_MS.store(0, Ordering::Release);
+    // Of packets on a channel that is closed nobody hears any more.
+    let taken = AIR_TAKEN.load(Ordering::Acquire);
+    AIR_HANDED.store(taken, Ordering::Release);
+    AIR_DONE.store(taken, Ordering::Release);
+    NO_RECEIPT_SINCE_MS.store(0, Ordering::Release);
+    AIR_TOO_LONG.store(false, Ordering::Release);
+}
+
+/// There are other headphones, or the same ones anew.
+pub fn forget_air() {
+    air_anew();
+    PAUSE_USELESS.store(false, Ordering::Release);
+    AIR_LONGEST_MS.store(0, Ordering::Release);
+    AIR_COUNTED.store(false, Ordering::Release);
 }
 
 pub(super) fn reset_audio_media_flow() {
@@ -823,6 +1046,7 @@ pub(super) fn send_audio_media(sdu: &[u8]) -> i32 {
     let result = send_media(sdu);
     if result == 0 {
         r.media_packets_queued.fetch_add(1, Ordering::Relaxed);
+        chip_gets_one();
     } else {
         return_media_flow_credit();
     }
@@ -846,16 +1070,208 @@ fn sync_stream_state(core: &mut Core, state: SourceState) {
     core.controller.model.touch();
 }
 
+// ---------------------------------------------------------------------------
+// The pause between songs
+// ---------------------------------------------------------------------------
+//
+// Real headphones (seen on AirPods Pro 2) play nothing more once the music has
+// stopped without a SUSPEND, even though they accept every further packet. So
+// each song ends with a SUSPEND and the next one begins with a START.
+
+/// How much sound the headphones may still hold when the last packet leaves, in addition to the
+/// music that was sent ahead.
+const DRAIN_MS: u32 = 500;
+/// Headphones that have not answered a SUSPEND by then are not going to.
+const PAUSE_ANSWER_MS: u32 = 3000;
+/// Timers of an earlier pause do nothing.
+static PAUSE_ROUND: AtomicU32 = AtomicU32::new(0);
+/// The timer of the last pause, until it has ended. The others would lie around
+/// for 3 seconds each. Only the Bluetooth owner touches it.
+static PAUSE_TIMER: AtomicU32 = AtomicU32::new(0);
+/// A stream that went quiet was paused, to be started anew. Once is enough for
+/// headphones that refuse it.
+static PAUSE_TRIED: AtomicBool = AtomicBool::new(false);
+/// They left a pause unanswered. That takes 3 seconds, so a jump does without from then on.
+static PAUSE_USELESS: AtomicBool = AtomicBool::new(false);
+/// How often a stream was started anew by itself since the headphones connected.
+pub static RESTARTS: AtomicU32 = AtomicU32::new(0);
+/// How long the headphones get between a pause and the next start, if it does not come
+/// later anyway. By hand nobody is much faster, and starts by hand are what is known to
+/// work with AirPods.
+const REST_MS: u32 = 300;
+/// When the headphones last said yes to a pause.
+static PAUSED_MS: AtomicU32 = AtomicU32::new(0);
+
+/// How much of [`REST_MS`] is left.
+fn rest_left() -> Option<u32> {
+    let since = audio_stream::monotonic_ms()?.wrapping_sub(PAUSED_MS.load(Ordering::Acquire));
+    REST_MS.checked_sub(since).filter(|left| *left != 0)
+}
+
+/// Says whether there is a timer for it.
+fn look_at_pause(delay_ms: u32) -> bool {
+    let owner = unsafe { bt_l2cap_owner() };
+    if owner.is_null() {
+        return false;
+    }
+    let token = unsafe { bt_alloc(core::mem::size_of::<u32>() as u32) } as *mut u32;
+    if token.is_null() {
+        return false;
+    }
+    unsafe {
+        token.write(PAUSE_ROUND.load(Ordering::Acquire));
+        let handle = bt_timer_add(
+            owner,
+            delay_ms,
+            PAUSE_EVENT,
+            pause_work as *const () as *mut core::ffi::c_void,
+            token.cast(),
+            CALLBACK_RETRY_TAG.as_ptr(),
+            1,
+        );
+        if handle == 0 {
+            bt_free(token.cast());
+        }
+        let mut last = PAUSE_TIMER.swap(handle, Ordering::AcqRel);
+        if last != 0 {
+            let _ = bt_timer_cancel(&mut last);
+        }
+        handle != 0
+    }
+}
+
+extern "C" fn pause_work(owner_valid: i32, _event: i32, argument: *mut core::ffi::c_void) -> i32 {
+    // Its handle is worth nothing now; the firmware may give it to another timer.
+    PAUSE_TIMER.store(0, Ordering::Release);
+    if argument.is_null() {
+        return 0;
+    }
+    let round = unsafe { argument.cast::<u32>().read() };
+    unsafe { bt_free(argument) };
+    if owner_valid != 0
+        && round == PAUSE_ROUND.load(Ordering::Acquire)
+        && try_with_core(pause_step).is_none()
+    {
+        // The page holds the core right now.
+        look_at_pause(CALLBACK_RETRY_DELAY_MS);
+    }
+    0
+}
+
+/// Asks the headphones to pause, or gives up on ones that never answered.
+fn pause_step(core: &mut Core) {
+    let r = runtime();
+    match core.source.state {
+        SourceState::Streaming if r.media_state.load(Ordering::Acquire) == MEDIA_COMPLETE => {
+            let Ok(len) = core.source.suspend(&mut core.signaling_out) else {
+                return;
+            };
+            if send_signaling(&core.signaling_out[..len]) == 0 {
+                r.media_state.store(MEDIA_SUSPENDING, Ordering::Release);
+                PAUSE_ROUND.fetch_add(1, Ordering::AcqRel);
+                look_at_pause(PAUSE_ANSWER_MS);
+            } else {
+                core.source.suspend_unanswered();
+            }
+        }
+        SourceState::Suspending => {
+            core.source.suspend_unanswered();
+            PAUSE_USELESS.store(true, Ordering::Release);
+            pause_settled(core);
+        }
+        // They have had their rest.
+        SourceState::Open => start_waiting(core),
+        _ => {}
+    }
+}
+
+/// Between songs again. Starts the song that was asked for in the meantime.
+fn pause_settled(core: &mut Core) {
+    end_song(core);
+    if core.source.state == SourceState::Open {
+        PAUSED_MS.store(audio_stream::monotonic_ms().unwrap_or(0), Ordering::Release);
+    }
+    start_waiting(core);
+    // The last song has been heard to its end only now.
+    tell_playback(core, super::playback::status(core));
+}
+
+/// Starts the song that waits for the end of a pause, if there is one.
+fn start_waiting(core: &mut Core) {
+    let r = runtime();
+    if r.media_flags
+        .fetch_and(!MEDIA_FLAG_START_WHEN_CONNECTED, Ordering::AcqRel)
+        & MEDIA_FLAG_START_WHEN_CONNECTED
+        == 0
+    {
+        return;
+    }
+    core.controller.model.stream = StreamState::Starting;
+    if let Err(error) = start_audio(core, input::buffer().generation()) {
+        r.last_error.store(error, Ordering::Release);
+        audio_stream::transport_lost();
+        core.controller.model.stream = StreamState::Open;
+    }
+}
+
+/// No song is playing any more; the stream itself may still be running.
+fn end_song(core: &mut Core) {
+    PAUSE_ROUND.fetch_add(1, Ordering::AcqRel);
+    runtime()
+        .media_state
+        .store(MEDIA_COMPLETE, Ordering::Release);
+    core.controller.model.stream = StreamState::Open;
+    core.controller.model.touch();
+}
+
+/// The headphones tidied up the quiet stream: set it up again on the same link.
+/// The song starts as soon as its new channel is open.
+fn reopen_stream(core: &mut Core) -> Result<(), i32> {
+    let r = runtime();
+    if r.transport_state.load(Ordering::Acquire) != TRANSPORT_CONNECTED {
+        return Err(ERR_MEDIA_STATE);
+    }
+    if r.media_state.load(Ordering::Acquire) != MEDIA_IDLE {
+        // The old channel is still closing.
+        return Err(ERRNO_EBUSY);
+    }
+    let len = core
+        .source
+        .reopen(&mut core.signaling_out)
+        .map_err(|_| ERR_MEDIA_STATE)?;
+    let sent = send_signaling(&core.signaling_out[..len]);
+    if sent != 0 {
+        core.source.stream_lost();
+        return Err(sent);
+    }
+    r.media_flags.fetch_or(
+        MEDIA_FLAG_SONG | MEDIA_FLAG_START_WHEN_CONNECTED,
+        Ordering::AcqRel,
+    );
+    Ok(())
+}
+
 /// Handles the AVDTP stream transitions that drive the media channel.
 fn handle_stream_transition(core: &mut Core, before: SourceState, after: SourceState) -> i32 {
     let r = runtime();
     match (before, after) {
         (SourceState::Opening, SourceState::Open) => media_submit_connect(),
         (SourceState::Starting, SourceState::Streaming) => {
-            if r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_EXTERNAL_STREAM != 0 {
-                audio_stream::begin(core, audio_device::input().generation())
+            audio_stream::stream_started();
+            if r.media_flags
+                .fetch_and(!MEDIA_FLAG_CANCELLED, Ordering::AcqRel)
+                & MEDIA_FLAG_CANCELLED
+                != 0
+            {
+                end_song(core);
+                pause_step(core);
+                0
+            } else if r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_SONG != 0 {
+                audio_stream::begin(core, input::buffer().generation())
             } else {
-                media_begin_tone(core)
+                end_song(core);
+                pause_step(core);
+                0
             }
         }
         (SourceState::Open, SourceState::Streaming) => {
@@ -865,45 +1281,59 @@ fn handle_stream_transition(core: &mut Core, before: SourceState, after: SourceS
                 return ERR_MEDIA_STATE;
             }
             r.media_state.store(MEDIA_STARTING, Ordering::Release);
-            if r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_EXTERNAL_STREAM != 0 {
-                audio_stream::begin(core, audio_device::input().generation())
+            if r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_SONG != 0 {
+                audio_stream::begin(core, input::buffer().generation())
             } else {
-                media_begin_tone(core)
+                end_song(core);
+                pause_step(core);
+                0
             }
         }
         (SourceState::Starting, SourceState::Open) => {
             // The sink refused START. Only this playback attempt fails: the
             // stream stays configured and the next play sends START again.
-            let external = r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_EXTERNAL_STREAM != 0;
-            media_cancel_timer();
+            let external = r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_SONG != 0;
+            forget_media_flags();
             if external {
-                audio_stream::transport_lost(ERR_REMOTE);
+                super::playback::cut_off(core);
+                audio_stream::transport_lost();
             }
             r.media_state.store(MEDIA_COMPLETE, Ordering::Release);
             r.last_error.store(ERR_REMOTE, Ordering::Release);
             0
         }
+        (SourceState::Suspending, SourceState::Open | SourceState::Streaming) => {
+            // Paused, or refused; either way the next song can start.
+            PAUSE_USELESS.store(false, Ordering::Release);
+            pause_settled(core);
+            0
+        }
         (SourceState::Streaming, SourceState::Open) => {
+            PAUSE_USELESS.store(false, Ordering::Release);
             // SUSPEND accepted; the producer will issue START again when data is
             // available. Both media timers are generation-cancelled here.
-            let external = r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_EXTERNAL_STREAM != 0;
-            media_cancel_timer();
+            let external = r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_SONG != 0;
+            forget_media_flags();
             audio_stream::cancel_timer();
             if external {
-                r.media_flags
-                    .fetch_or(MEDIA_FLAG_EXTERNAL_STREAM, Ordering::AcqRel);
-                let input = audio_device::input();
+                r.media_flags.fetch_or(MEDIA_FLAG_SONG, Ordering::AcqRel);
+                let input = input::buffer();
                 input.mark_underrun(input.generation());
-                let _ = audio_stream::schedule_wake();
+                // What they held is gone.
+                let again = super::playback::go_back(core);
+                if !again {
+                    let _ = audio_stream::schedule_wake();
+                }
             }
             r.media_state.store(MEDIA_COMPLETE, Ordering::Release);
             0
         }
         (_, SourceState::Idle) => {
+            super::playback::cut_off(core);
             let media_cid = r.media_cid.load(Ordering::Acquire);
             if media_cid > 0x3f {
                 if media_disconnect().is_err() {
-                    media_cancel_timer();
+                    forget_media_flags();
                     audio_stream::cancel_timer();
                     r.media_generation.fetch_add(1, Ordering::AcqRel);
                     r.media_cid.store(0, Ordering::Release);
@@ -914,7 +1344,7 @@ fn handle_stream_transition(core: &mut Core, before: SourceState, after: SourceS
                 // CLOSE/ABORT can arrive while the second L2CAP request is still
                 // connecting and therefore has no CID to disconnect. Invalidate
                 // that request's callback generation before allowing reconnect.
-                media_cancel_timer();
+                forget_media_flags();
                 audio_stream::cancel_timer();
                 r.media_generation.fetch_add(1, Ordering::AcqRel);
                 r.media_mtu.store(0, Ordering::Release);
@@ -955,26 +1385,137 @@ pub(super) fn queue_audio_retry(
     queue_owned_callback(run, event, argument)
 }
 
-extern "C" fn signaling_retry_work(
+// ---------------------------------------------------------------------------
+// Channel messages
+// ---------------------------------------------------------------------------
+
+/// Which channel a message is about; media names its connection attempt.
+#[derive(Clone, Copy)]
+enum Channel {
+    Signaling,
+    Avrcp,
+    Media(u32),
+}
+
+type Message = (Channel, u32, *mut core::ffi::c_void);
+const WAITING_MAX: usize = 16;
+
+/// Messages that arrived while the page held the core, oldest first.
+///
+/// None may be lost or overtaken: "open" only makes sense after "number given".
+/// Trying each one again by itself breaks that order: the next message may
+/// arrive before a timer of 5 ms ends. Only the Bluetooth owner touches this
+/// list, from channel callbacks and its timers.
+struct Waiting {
+    messages: [Option<Message>; WAITING_MAX],
+    count: usize,
+    timer: bool,
+}
+
+struct OwnerOnly(core::cell::UnsafeCell<Waiting>);
+// SAFETY: see `Waiting`; there is one Bluetooth owner task.
+unsafe impl Sync for OwnerOnly {}
+static WAITING: OwnerOnly = OwnerOnly(core::cell::UnsafeCell::new(Waiting {
+    messages: [None; WAITING_MAX],
+    count: 0,
+    timer: false,
+}));
+
+/// Handles one message. False when the core is busy; nothing has happened then.
+fn handle((channel, event, argument): Message) -> bool {
+    match channel {
+        Channel::Signaling => signaling_event(event, argument),
+        Channel::Avrcp => avrcp_event(event, argument),
+        Channel::Media(generation) => media_event(event, argument, generation),
+    }
+}
+
+fn catch_up(waiting: &mut Waiting) {
+    let mut done = 0;
+    while done < waiting.count && waiting.messages[done].is_none_or(handle) {
+        done += 1;
+    }
+    waiting.messages.copy_within(done..waiting.count, 0);
+    waiting.count -= done;
+}
+
+fn look_again(waiting: &mut Waiting) {
+    if waiting.count != 0 && !waiting.timer {
+        waiting.timer = queue_owned_callback(waiting_work, WAITING_EVENT, core::ptr::null_mut());
+    }
+}
+
+extern "C" fn waiting_work(
     _owner_valid: i32,
-    event: i32,
-    argument: *mut core::ffi::c_void,
+    _event: i32,
+    _argument: *mut core::ffi::c_void,
 ) -> i32 {
-    l2cap_callback_impl(event as u32, argument, true)
+    // SAFETY: owner timers run in the Bluetooth owner, one at a time.
+    let waiting = unsafe { &mut *WAITING.0.get() };
+    waiting.timer = false;
+    catch_up(waiting);
+    look_again(waiting);
+    0
 }
 
-extern "C" fn l2cap_callback(event: u32, argument: *mut core::ffi::c_void) -> i32 {
-    l2cap_callback_impl(event, argument, false)
+/// Handles what still waits, for when its timer was dropped.
+pub fn look_at_waiting() {
+    let owner = unsafe { bt_l2cap_owner() };
+    if !owner.is_null() {
+        unsafe {
+            let _ = bt_queue_external(
+                owner,
+                waiting_work,
+                bt_queue_free_addr(),
+                core::ptr::null_mut(),
+                WAITING_EVENT,
+            );
+        }
+    }
 }
 
-fn l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, blocking: bool) -> i32 {
-    let r = runtime();
+fn receive(channel: Channel, event: u32, argument: *mut core::ffi::c_void) -> i32 {
     if argument.is_null() {
         return 0;
     }
-    // Initial firmware callbacks never block the Bluetooth stack. If the core
-    // is busy, ownership moves to queued Bluetooth-owner work, where a short
-    // blocking acquisition guarantees the event is not discarded.
+    // SAFETY: the stack calls channel callbacks in the Bluetooth owner only.
+    let waiting = unsafe { &mut *WAITING.0.get() };
+    catch_up(waiting);
+    let message = (channel, event, argument);
+    if waiting.count == 0 && handle(message) {
+        return 0;
+    }
+    if waiting.count == WAITING_MAX {
+        give_up(channel);
+        unsafe { bt_free(argument) };
+        return 0;
+    }
+    waiting.messages[waiting.count] = Some(message);
+    waiting.count += 1;
+    look_again(waiting);
+    0
+}
+
+/// The core stayed busy for more messages than can wait.
+fn give_up(channel: Channel) {
+    let r = runtime();
+    r.last_error.store(ERRNO_EBUSY, Ordering::Release);
+    match channel {
+        Channel::Signaling => r.transport_state.store(TRANSPORT_FAILED, Ordering::Release),
+        Channel::Avrcp => {
+            r.avrcp_error.store(ERRNO_EBUSY, Ordering::Release);
+            r.avrcp_state.store(AVRCP_FAILED, Ordering::Release);
+        }
+        Channel::Media(_) => r.media_state.store(MEDIA_FAILED, Ordering::Release),
+    }
+}
+
+extern "C" fn l2cap_callback(event: u32, argument: *mut core::ffi::c_void) -> i32 {
+    receive(Channel::Signaling, event, argument)
+}
+
+fn signaling_event(event: u32, argument: *mut core::ffi::c_void) -> bool {
+    let r = runtime();
     let dispatch = |core: &mut Core| {
         let packet = argument as *const u8;
         let result = (|| match event {
@@ -1024,6 +1565,10 @@ fn l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, blocking: b
                 let offset = unsafe { u16_at(packet, 2) } as usize;
                 let cid = unsafe { u16_at(packet, 4) };
                 let state = r.transport_state.load(Ordering::Acquire);
+                if state == TRANSPORT_DISCONNECTING {
+                    // An answer that crossed our goodbye.
+                    return 0;
+                }
                 if state != TRANSPORT_CONNECTED
                     || cid != r.signaling_cid.load(Ordering::Acquire) as u16
                     || total < offset
@@ -1090,11 +1635,12 @@ fn l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, blocking: b
                 }
                 r.signaling_cid.store(0, Ordering::Release);
                 r.signaling_mtu.store(mtu as u32, Ordering::Release);
-                if mtu != 0 {
+                // The Band 10 gives a reason even when the listener hung up.
+                if mtu != 0 && state != TRANSPORT_DISCONNECTING {
                     r.last_error.store(ERR_REMOTE, Ordering::Release);
                 }
-                media_cancel_timer();
-                audio_stream::transport_lost(ERR_MEDIA_REMOTE);
+                forget_media_flags();
+                audio_stream::transport_lost();
                 let media_state = r.media_state.load(Ordering::Acquire);
                 let media_cid = r.media_cid.load(Ordering::Acquire);
                 let awaiting_media_disconnect = if media_cid > 0x3f {
@@ -1117,12 +1663,13 @@ fn l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, blocking: b
                     r.media_state.store(MEDIA_IDLE, Ordering::Release);
                 }
                 core.source.media_connected = false;
-                core.source = avdtp::Source::new(r.generation);
+                core.source = avdtp::Source::with_policy(r.generation, super::rate::policy());
                 r.transport_state.store(TRANSPORT_READY, Ordering::Release);
                 if let Some(address) = target_load() {
                     bluetooth::cancel_connect_pairing(address);
                     core.controller.disconnected(Address(address));
                 }
+                super::playback::link_closed(core);
                 0
             }
             _ => ERR_STATE,
@@ -1135,24 +1682,12 @@ fn l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, blocking: b
         }
         result
     };
-    // A queued retry runs in a high-priority Bluetooth owner context. Blocking
-    // here can priority-invert the lower-priority lock holder forever, so both
-    // the original callback and its single retry must remain non-blocking.
-    let handled = try_with_core(dispatch);
-    if handled.is_some() {
-        unsafe { bt_free(argument) };
-        return 0;
+    // Blocking here could stop the lower-priority task that holds the core.
+    if try_with_core(dispatch).is_none() {
+        return false;
     }
-    if !blocking
-        && event <= u8::MAX as u32
-        && queue_owned_callback(signaling_retry_work, event as u8, argument)
-    {
-        return 0;
-    }
-    r.last_error.store(ERRNO_EBUSY, Ordering::Release);
-    r.transport_state.store(TRANSPORT_FAILED, Ordering::Release);
     unsafe { bt_free(argument) };
-    0
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1210,22 +1745,11 @@ fn avrcp_submit_connect() -> i32 {
     0
 }
 
-extern "C" fn avrcp_retry_work(
-    _owner_valid: i32,
-    event: i32,
-    argument: *mut core::ffi::c_void,
-) -> i32 {
-    avrcp_l2cap_callback_impl(event as u32, argument, true)
-}
-
 extern "C" fn avrcp_l2cap_callback(event: u32, argument: *mut core::ffi::c_void) -> i32 {
-    avrcp_l2cap_callback_impl(event, argument, false)
+    receive(Channel::Avrcp, event, argument)
 }
 
-fn avrcp_l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, blocking: bool) -> i32 {
-    if argument.is_null() {
-        return 0;
-    }
+fn avrcp_event(event: u32, argument: *mut core::ffi::c_void) -> bool {
     let r = runtime();
     let packet = argument.cast::<u8>();
     r.avrcp_last_event.store(event, Ordering::Release);
@@ -1251,11 +1775,14 @@ fn avrcp_l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, block
                     Ordering::Release,
                 );
                 r.avrcp_state.store(AVRCP_CONNECTED, Ordering::Release);
+                VOLUME_KNOWN.store(false, Ordering::Release);
                 let volume = r
                     .avrcp_volume
                     .load(Ordering::Acquire)
                     .min(avrcp::MAX_VOLUME as u32) as u8;
-                match core.avrcp.connected_for_volume_sync(volume) {
+                let synced = core.avrcp.connected_for_volume_sync(volume);
+                core.avrcp.offer_playback(super::playback::status(core));
+                match synced {
                     Ok(()) => match core.avrcp.register_volume_notification(&mut core.avrcp_out) {
                         Ok(len) => send_avrcp(&core.avrcp_out[..len]),
                         Err(_) => ERR_AVRCP_STATE,
@@ -1267,6 +1794,9 @@ fn avrcp_l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, block
                 let total = unsafe { u16_at(packet, 0) } as usize;
                 let offset = unsafe { u16_at(packet, 2) } as usize;
                 let cid = unsafe { u16_at(packet, 4) };
+                if r.avrcp_state.load(Ordering::Acquire) == AVRCP_DISCONNECTING {
+                    return 0;
+                }
                 if r.avrcp_state.load(Ordering::Acquire) != AVRCP_CONNECTED
                     || cid != r.avrcp_cid.load(Ordering::Acquire) as u16
                     || total < offset
@@ -1285,9 +1815,14 @@ fn avrcp_l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, block
                 r.avrcp_packets_received.fetch_add(1, Ordering::Relaxed);
                 match core.avrcp.receive(input, &mut core.avrcp_out) {
                     Ok(AvrcpEvent::Volume(volume)) => {
-                        r.avrcp_volume.store(volume as u32, Ordering::Release);
+                        // Until now this was the volume from the last time.
+                        let before = r.avrcp_volume.swap(volume as u32, Ordering::AcqRel) as u8;
                         volume_store::mark_target_pending(volume);
-                        if core.avrcp.state == avrcp::State::Ready {
+                        let first = !VOLUME_KNOWN.swap(true, Ordering::AcqRel);
+                        let limit = GENTLE_VOLUME.max(before);
+                        if first && volume > limit {
+                            send_volume(core, limit)
+                        } else if core.avrcp.state == avrcp::State::Ready {
                             match core.avrcp.register_volume_notification(&mut core.avrcp_out) {
                                 Ok(len) => send_avrcp(&core.avrcp_out[..len]),
                                 Err(_) => ERR_AVRCP_STATE,
@@ -1317,8 +1852,9 @@ fn avrcp_l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, block
                         control,
                         response_len,
                     }) => {
-                        let _ = audio_device::enqueue_media_control(control);
-                        send_avrcp(&core.avrcp_out[..response_len])
+                        let sent = send_avrcp(&core.avrcp_out[..response_len]);
+                        super::playback::remote(core, control);
+                        sent
                     }
                     Ok(AvrcpEvent::PeerCommand(len)) => send_avrcp(&core.avrcp_out[..len]),
                     Ok(AvrcpEvent::None) => 0,
@@ -1367,48 +1903,103 @@ fn avrcp_l2cap_callback_impl(event: u32, argument: *mut core::ffi::c_void, block
         }
         result
     };
-    let handled = try_with_core(dispatch);
-    if handled.is_some() {
-        unsafe { bt_free(argument) };
-        return 0;
+    if try_with_core(dispatch).is_none() {
+        return false;
     }
-    if !blocking
-        && event <= u8::MAX as u32
-        && queue_owned_callback(avrcp_retry_work, event as u8, argument)
-    {
-        return 0;
-    }
-    r.last_error.store(ERRNO_EBUSY, Ordering::Release);
-    r.avrcp_error.store(ERRNO_EBUSY, Ordering::Release);
-    r.avrcp_state.store(AVRCP_FAILED, Ordering::Release);
     unsafe { bt_free(argument) };
+    true
+}
+
+/// Nobody should be startled by the first note: it is no louder than the last
+/// time with these headphones, or than half their range if that is more.
+const GENTLE_VOLUME: u8 = 0x3f;
+static WANTED_VOLUME: AtomicU32 = AtomicU32::new(0);
+/// The headphones have told their volume on the current control channel.
+static VOLUME_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// The headphones' own volume from 0 to 127, once they have told it.
+pub fn headphone_volume() -> Option<u8> {
+    let r = runtime();
+    (r.avrcp_state.load(Ordering::Acquire) == AVRCP_CONNECTED
+        && VOLUME_KNOWN.load(Ordering::Acquire))
+    .then(|| {
+        r.avrcp_volume
+            .load(Ordering::Acquire)
+            .min(u32::from(avrcp::MAX_VOLUME)) as u8
+    })
+}
+
+/// Tells the headphones whether music plays, if they want to know.
+/// Only from the Bluetooth owner: no other task may send.
+pub fn tell_playback(core: &mut Core, status: avrcp::PlaybackStatus) {
+    let r = runtime();
+    if r.avrcp_state.load(Ordering::Acquire) != AVRCP_CONNECTED {
+        return;
+    }
+    if let Ok(len @ 1..) = core.avrcp.playback_changed(status, &mut core.avrcp_out) {
+        let error = send_avrcp(&core.avrcp_out[..len]);
+        if error != 0 {
+            r.avrcp_error.store(error, Ordering::Release);
+        }
+    }
+}
+
+/// Only from the Bluetooth owner: no other task may send.
+fn send_volume(core: &mut Core, volume: u8) -> i32 {
+    let r = runtime();
+    r.avrcp_volume.store(volume as u32, Ordering::Release);
+    volume_store::mark_target_pending(volume);
+    if r.avrcp_state.load(Ordering::Acquire) != AVRCP_CONNECTED {
+        return 0;
+    }
+    match core.avrcp.set_absolute_volume(volume, &mut core.avrcp_out) {
+        Ok(len) => send_avrcp(&core.avrcp_out[..len]),
+        Err(_) => ERR_AVRCP_STATE,
+    }
+}
+
+extern "C" fn volume_work(
+    _owner_valid: i32,
+    _event: i32,
+    _argument: *mut core::ffi::c_void,
+) -> i32 {
+    let volume = WANTED_VOLUME.load(Ordering::Acquire) as u8;
+    match try_with_core(|core| send_volume(core, volume)) {
+        Some(0) => {}
+        Some(error) => runtime().avrcp_error.store(error, Ordering::Release),
+        // The page holds the core right now; look again shortly.
+        None => {
+            let _ = queue_owned_callback(volume_work, VOLUME_EVENT, core::ptr::null_mut());
+        }
+    }
     0
 }
 
-pub fn absolute_volume_percent() -> u32 {
-    let volume = runtime()
-        .avrcp_volume
-        .load(Ordering::Acquire)
-        .min(avrcp::MAX_VOLUME as u32) as u8;
-    avrcp::absolute_to_percent(volume)
+extern "C" fn volume_cancel(
+    _owner_valid: i32,
+    _event: i32,
+    _argument: *mut core::ffi::c_void,
+) -> i32 {
+    0
 }
 
-pub fn set_absolute_volume(percent: u32) -> Result<(), i32> {
-    let volume = avrcp::percent_to_absolute(percent);
-    with_core(|core| {
-        let r = runtime();
-        r.avrcp_volume.store(volume as u32, Ordering::Release);
-        volume_store::mark_target_pending(volume);
-        if r.avrcp_state.load(Ordering::Acquire) != AVRCP_CONNECTED {
-            return Ok(());
-        }
-        let len = core
-            .avrcp
-            .set_absolute_volume(volume, &mut core.avrcp_out)
-            .map_err(|_| ERR_AVRCP_STATE)?;
-        let result = send_avrcp(&core.avrcp_out[..len]);
-        if result == 0 { Ok(()) } else { Err(result) }
-    })
+/// Asks the Bluetooth owner to change the headphones' volume, from any task.
+pub fn request_volume(volume: u8) -> Result<(), i32> {
+    let owner = unsafe { bt_l2cap_owner() };
+    if owner.is_null() {
+        return Err(ERR_STATE);
+    }
+    WANTED_VOLUME.store(u32::from(volume.min(avrcp::MAX_VOLUME)), Ordering::Release);
+    unsafe {
+        let _ = bt_queue_external(
+            owner,
+            volume_work,
+            volume_cancel as *const () as *mut core::ffi::c_void,
+            core::ptr::dangling_mut(),
+            VOLUME_EVENT,
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1467,90 +2058,31 @@ fn media_submit_connect() -> i32 {
     0
 }
 
+/// The parity in the callback tells an old attempt's messages from the current one's.
+fn media_message(event: u32, argument: *mut core::ffi::c_void, parity: u32) -> i32 {
+    let generation = runtime().media_generation.load(Ordering::Acquire);
+    if generation & 1 != parity {
+        if !argument.is_null() {
+            unsafe { bt_free(argument) };
+        }
+        return 0;
+    }
+    receive(Channel::Media(generation), event, argument)
+}
+
 extern "C" fn media_l2cap_callback_even(event: u32, argument: *mut core::ffi::c_void) -> i32 {
-    media_l2cap_callback_impl(event, argument, 0, false, None)
+    media_message(event, argument, 0)
 }
 
 extern "C" fn media_l2cap_callback_odd(event: u32, argument: *mut core::ffi::c_void) -> i32 {
-    media_l2cap_callback_impl(event, argument, 1, false, None)
+    media_message(event, argument, 1)
 }
 
-extern "C" fn media_retry_work(
-    _owner_valid: i32,
-    event: i32,
-    argument: *mut core::ffi::c_void,
-) -> i32 {
-    if argument.is_null() {
-        return 0;
-    }
-    let token = unsafe { argument.cast::<MediaRetryToken>().read() };
-    unsafe { bt_free(argument) };
-    if event != token.event as i32 {
-        unsafe { bt_free(token.argument) };
-        return 0;
-    }
-    media_l2cap_callback_impl(
-        token.event,
-        token.argument,
-        token.generation & 1,
-        true,
-        Some(token.generation),
-    )
-}
-
-fn queue_media_retry(event: u32, argument: *mut core::ffi::c_void, generation: u32) -> bool {
-    if event > u8::MAX as u32 {
-        return false;
-    }
-    let token =
-        unsafe { bt_alloc(core::mem::size_of::<MediaRetryToken>() as u32) } as *mut MediaRetryToken;
-    if token.is_null() {
-        return false;
-    }
-    unsafe {
-        token.write(MediaRetryToken {
-            generation,
-            event,
-            argument,
-        });
-    }
-    let owner = unsafe { bt_l2cap_owner() };
-    let queued = !owner.is_null()
-        && unsafe {
-            bt_timer_add(
-                owner,
-                CALLBACK_RETRY_DELAY_MS,
-                event as u8,
-                media_retry_work as *const () as *mut core::ffi::c_void,
-                token.cast(),
-                CALLBACK_RETRY_TAG.as_ptr(),
-                1,
-            ) != 0
-        };
-    if !queued {
-        unsafe { bt_free(token.cast()) };
-        return false;
-    }
-    true
-}
-
-fn media_l2cap_callback_impl(
-    event: u32,
-    argument: *mut core::ffi::c_void,
-    generation_parity: u32,
-    blocking: bool,
-    exact_generation: Option<u32>,
-) -> i32 {
+fn media_event(event: u32, argument: *mut core::ffi::c_void, generation: u32) -> bool {
     let r = runtime();
-    if argument.is_null() {
-        return 0;
-    }
-    let media_generation = r.media_generation.load(Ordering::Acquire);
-    if media_generation & 1 != generation_parity
-        || exact_generation.is_some_and(|generation| generation != media_generation)
-    {
+    if r.media_generation.load(Ordering::Acquire) != generation {
         unsafe { bt_free(argument) };
-        return 0;
+        return true;
     }
     let dispatch = |core: &mut Core| {
         let packet = argument as *const u8;
@@ -1586,21 +2118,15 @@ fn media_l2cap_callback_impl(
                         match core.source.state {
                             SourceState::Open => {
                                 if let Err(error) =
-                                    submit_tone_start(&mut core.source, &mut core.signaling_out)
+                                    submit_start(&mut core.source, &mut core.signaling_out)
                                 {
                                     return error;
                                 }
                             }
                             SourceState::Streaming => {
                                 r.media_state.store(MEDIA_STARTING, Ordering::Release);
-                                let result = if r.media_flags.load(Ordering::Acquire)
-                                    & MEDIA_FLAG_EXTERNAL_STREAM
-                                    != 0
-                                {
-                                    audio_stream::begin(core, audio_device::input().generation())
-                                } else {
-                                    media_begin_tone(core)
-                                };
+                                let result =
+                                    audio_stream::begin(core, input::buffer().generation());
                                 if result != 0 {
                                     return result;
                                 }
@@ -1611,12 +2137,15 @@ fn media_l2cap_callback_impl(
                         }
                     } else if core.source.state == SourceState::Open {
                         core.controller.stream_ready();
+                        super::playback::ready(core);
                     }
                 }
                 0
             }
             EVENT_CHANNEL_STATUS_4 | EVENT_CHANNEL_STATUS_5 | EVENT_DATA => 0,
             EVENT_FLOW_STATUS => {
+                // The channel, the link, how many packets (0x0c3c17f8 in the firmware).
+                chip_took_one(unsafe { u16_at(packet, 2) });
                 release_media_flow_credit();
                 audio_stream::media_flow_credit();
                 0
@@ -1627,14 +2156,29 @@ fn media_l2cap_callback_impl(
                 if cid != r.media_cid.load(Ordering::Acquire) as u16 {
                     return ERR_MEDIA_STATE;
                 }
-                media_cancel_timer();
-                audio_stream::transport_lost(ERR_MEDIA_REMOTE);
+                // The Band 10 gives a reason even when the listener hung up.
+                let ours = media_state == MEDIA_DISCONNECTING
+                    || r.transport_state.load(Ordering::Acquire) == TRANSPORT_DISCONNECTING;
+                let playing = matches!(media_state, MEDIA_STARTING | MEDIA_STREAMING);
+                forget_media_flags();
+                audio_stream::transport_lost();
                 core.source.media_connected = false;
+                if !ours {
+                    super::playback::cut_off(core);
+                    // Without its channel the stream is gone; Play sets it up again.
+                    core.source.stream_lost();
+                    core.controller.model.stream = StreamState::Idle;
+                    core.controller.model.touch();
+                }
                 r.media_cid.store(0, Ordering::Release);
                 r.media_mtu.store(0, Ordering::Release);
                 r.media_tx_outstanding.store(0, Ordering::Release);
                 r.last_error.store(
-                    if reason == 0 { 0 } else { ERR_MEDIA_REMOTE },
+                    if reason == 0 || ours || !playing {
+                        0
+                    } else {
+                        ERR_MEDIA_REMOTE
+                    },
                     Ordering::Release,
                 );
                 r.media_state.store(MEDIA_IDLE, Ordering::Release);
@@ -1655,21 +2199,12 @@ fn media_l2cap_callback_impl(
         }
         result
     };
-    // A queued retry runs in a high-priority Bluetooth owner context. Blocking
-    // here can priority-invert the lower-priority lock holder forever, so both
-    // the original callback and its single retry must remain non-blocking.
-    let handled = try_with_core(dispatch);
-    if handled.is_some() {
-        unsafe { bt_free(argument) };
-        return 0;
+    // Blocking here could stop the lower-priority task that holds the core.
+    if try_with_core(dispatch).is_none() {
+        return false;
     }
-    if !blocking && queue_media_retry(event, argument, media_generation) {
-        return 0;
-    }
-    r.last_error.store(ERRNO_EBUSY, Ordering::Release);
-    r.media_state.store(MEDIA_FAILED, Ordering::Release);
     unsafe { bt_free(argument) };
-    0
+    true
 }
 
 fn media_disconnect() -> Result<(), i32> {
@@ -1683,7 +2218,7 @@ fn media_disconnect() -> Result<(), i32> {
     if request.is_null() {
         return Err(ERR_MEDIA_ALLOC);
     }
-    media_cancel_timer();
+    forget_media_flags();
     audio_stream::cancel_timer();
     unsafe {
         (*request).private_cid = r.media_cid.load(Ordering::Acquire) as u16;
@@ -1694,36 +2229,92 @@ fn media_disconnect() -> Result<(), i32> {
     Ok(())
 }
 
-fn media_cancel_timer() {
-    let r = runtime();
-    let _ = r.media_timer_generation.fetch_add(1, Ordering::AcqRel);
-    let mut handle = r.media_timer_handle.swap(0, Ordering::AcqRel);
-    if handle != 0 {
-        unsafe { bt_timer_cancel(&mut handle) };
-    }
-    r.media_flags.store(0, Ordering::Release);
+/// Nothing waits for the headphones' answer any more.
+fn forget_media_flags() {
+    runtime().media_flags.store(0, Ordering::Release);
 }
 
 // ---------------------------------------------------------------------------
 // External audio stream
 // ---------------------------------------------------------------------------
 
+/// The headphones have agreed on a stream, whether it plays or not.
+pub fn stream_is_set_up(core: &Core) -> bool {
+    matches!(
+        core.source.state,
+        SourceState::Open
+            | SourceState::Starting
+            | SourceState::Streaming
+            | SourceState::Suspending
+    )
+}
+
 pub fn start_audio(core: &mut Core, generation: u32) -> Result<(), i32> {
     let r = runtime();
-    if audio_device::input().generation() != generation
-        || r.media_timer_handle.load(Ordering::Acquire) != 0
-    {
+    if input::buffer().generation() != generation {
         return Err(ERR_MEDIA_STATE);
+    }
+    if core.source.state == SourceState::Streaming && audio_stream::went_quiet() {
+        if PAUSE_TRIED.load(Ordering::Acquire) {
+            // They cannot be paused. No more can be done than to go on as if they had
+            // just been started.
+            audio_stream::stream_started();
+        } else {
+            // It cannot simply go on: the headphones would stay silent.
+            pause_quiet_stream(core);
+        }
     }
     let source_state = core.source.state;
-    if source_state != SourceState::Open && source_state != SourceState::Streaming {
-        return Err(ERR_MEDIA_STATE);
+    if source_state != SourceState::Suspending {
+        PAUSE_TRIED.store(false, Ordering::Release);
     }
-    r.media_flags
-        .fetch_or(MEDIA_FLAG_EXTERNAL_STREAM, Ordering::AcqRel);
+    if source_state == SourceState::Open
+        && let Some(left) = rest_left()
+    {
+        PAUSE_ROUND.fetch_add(1, Ordering::AcqRel);
+        if look_at_pause(left) {
+            r.media_flags.fetch_or(
+                MEDIA_FLAG_SONG | MEDIA_FLAG_START_WHEN_CONNECTED,
+                Ordering::AcqRel,
+            );
+            return Ok(());
+        }
+    }
+    match source_state {
+        SourceState::Open | SourceState::Streaming => {}
+        SourceState::Suspending => {
+            // Starts once the headphones have answered the pause.
+            r.media_flags.fetch_or(
+                MEDIA_FLAG_SONG | MEDIA_FLAG_START_WHEN_CONNECTED,
+                Ordering::AcqRel,
+            );
+            return Ok(());
+        }
+        SourceState::Idle => return reopen_stream(core),
+        SourceState::Starting => {
+            // The answer to START is on its way; it starts this song then.
+            r.media_flags.fetch_or(MEDIA_FLAG_SONG, Ordering::AcqRel);
+            r.media_flags
+                .fetch_and(!MEDIA_FLAG_CANCELLED, Ordering::AcqRel);
+            return Ok(());
+        }
+        SourceState::Discovering
+        | SourceState::ReadingCapabilities
+        | SourceState::Configuring
+        | SourceState::Opening => {
+            r.media_flags.fetch_or(
+                MEDIA_FLAG_SONG | MEDIA_FLAG_START_WHEN_CONNECTED,
+                Ordering::AcqRel,
+            );
+            return Ok(());
+        }
+        SourceState::Failed => return Err(ERR_MEDIA_STATE),
+    }
+    PAUSE_ROUND.fetch_add(1, Ordering::AcqRel);
+    r.media_flags.fetch_or(MEDIA_FLAG_SONG, Ordering::AcqRel);
     match r.media_state.load(Ordering::Acquire) {
         MEDIA_CONNECTED | MEDIA_COMPLETE if source_state == SourceState::Open => {
-            submit_tone_start(&mut core.source, &mut core.signaling_out)
+            submit_start(&mut core.source, &mut core.signaling_out)
         }
         MEDIA_CONNECTED | MEDIA_COMPLETE | MEDIA_STREAMING
             if source_state == SourceState::Streaming =>
@@ -1744,7 +2335,7 @@ pub fn start_audio(core: &mut Core, generation: u32) -> Result<(), i32> {
             let result = media_submit_connect();
             if result != 0 {
                 r.media_flags.fetch_and(
-                    !(MEDIA_FLAG_START_WHEN_CONNECTED | MEDIA_FLAG_EXTERNAL_STREAM),
+                    !(MEDIA_FLAG_START_WHEN_CONNECTED | MEDIA_FLAG_SONG),
                     Ordering::AcqRel,
                 );
                 return Err(result);
@@ -1757,24 +2348,65 @@ pub fn start_audio(core: &mut Core, generation: u32) -> Result<(), i32> {
             Ok(())
         }
         _ => {
-            r.media_flags
-                .fetch_and(!MEDIA_FLAG_EXTERNAL_STREAM, Ordering::AcqRel);
+            r.media_flags.fetch_and(!MEDIA_FLAG_SONG, Ordering::AcqRel);
             Err(ERR_MEDIA_STATE)
         }
     }
 }
 
-pub fn complete_audio(core: &mut Core) {
+/// Pauses a stream that has carried no music for too long. It is started again as soon
+/// as a song asks for it.
+fn pause_quiet_stream(core: &mut Core) {
+    RESTARTS.fetch_add(1, Ordering::AcqRel);
+    silence(core);
+}
+
+/// Pauses such a stream and starts it again, for the song that is open.
+pub fn start_anew(core: &mut Core) -> Result<(), i32> {
+    pause_quiet_stream(core);
+    core.controller.model.stream = StreamState::Starting;
+    start_audio(core, input::buffer().generation())
+}
+
+/// Pauses the stream, and the headphones throw away what they still hold. The song that comes
+/// next starts it again.
+pub fn silence(core: &mut Core) {
+    if core.source.state == SourceState::Streaming {
+        audio_stream::hushed();
+        PAUSE_TRIED.store(true, Ordering::Release);
+        complete_audio(core, false);
+    }
+}
+
+/// The same, so that a jump can be heard at once. Headphones that never answer a pause play on.
+pub fn hush(core: &mut Core) {
+    if !PAUSE_USELESS.load(Ordering::Acquire) {
+        silence(core);
+    }
+}
+
+/// Ends a song. `drain` lets the headphones play what they still hold first.
+pub fn complete_audio(core: &mut Core, drain: bool) {
     let r = runtime();
     audio_stream::cancel_timer();
     r.media_flags.fetch_and(
-        !(MEDIA_FLAG_EXTERNAL_STREAM | MEDIA_FLAG_START_WHEN_CONNECTED),
+        !(MEDIA_FLAG_SONG | MEDIA_FLAG_START_WHEN_CONNECTED),
         Ordering::AcqRel,
     );
-    if core.source.state == SourceState::Streaming {
-        r.media_state.store(MEDIA_COMPLETE, Ordering::Release);
-        core.controller.model.stream = StreamState::Open;
-        core.controller.model.touch();
+    match core.source.state {
+        SourceState::Streaming => {
+            end_song(core);
+            if drain {
+                look_at_pause(DRAIN_MS + audio_stream::ahead_ms());
+            } else {
+                pause_step(core);
+            }
+        }
+        SourceState::Starting => {
+            r.media_flags
+                .fetch_or(MEDIA_FLAG_CANCELLED, Ordering::AcqRel);
+        }
+        _ => {}
     }
 }
 
@@ -1782,7 +2414,7 @@ pub fn audio_failed(_generation: u32) {
     let r = runtime();
     audio_stream::cancel_timer();
     r.media_flags.fetch_and(
-        !(MEDIA_FLAG_EXTERNAL_STREAM | MEDIA_FLAG_START_WHEN_CONNECTED),
+        !(MEDIA_FLAG_SONG | MEDIA_FLAG_START_WHEN_CONNECTED),
         Ordering::AcqRel,
     );
     if matches!(
@@ -1791,111 +2423,18 @@ pub fn audio_failed(_generation: u32) {
     ) {
         r.media_state.store(MEDIA_COMPLETE, Ordering::Release);
     }
+    PAUSE_ROUND.fetch_add(1, Ordering::AcqRel);
+    look_at_pause(1);
     let _ = try_with_core(|core| {
         if core.source.state == SourceState::Open || core.source.state == SourceState::Streaming {
             core.controller.model.stream = StreamState::Open;
             core.controller.model.touch();
         }
+        super::playback::failed(core, r.last_error.load(Ordering::Acquire));
     });
 }
 
-// ---------------------------------------------------------------------------
-// Test tone
-// ---------------------------------------------------------------------------
-
-extern "C" fn tone_work(_owner_valid: i32, event: i32, argument: *mut core::ffi::c_void) -> i32 {
-    if argument.is_null() {
-        return 0;
-    }
-    let generation = unsafe { argument.cast::<u32>().read() };
-    unsafe { bt_free(argument) };
-    let r = runtime();
-    if event != TONE_TIMER_EVENT as i32 || generation != r.generation {
-        return 0;
-    }
-    match try_with_core(|core| {
-        let result = play_tone(core);
-        if result.is_err() && core.controller.model.stream == StreamState::Starting {
-            core.controller.model.stream = StreamState::Open;
-            core.controller.model.touch();
-        }
-        result
-    }) {
-        Some(Ok(())) => r.last_error.store(0, Ordering::Release),
-        Some(Err(error)) => r.last_error.store(error, Ordering::Release),
-        None => r.last_error.store(ERRNO_EBUSY, Ordering::Release),
-    }
-    0
-}
-
-pub fn schedule_play_tone() -> Result<(), i32> {
-    let r = runtime();
-    let owner = unsafe { bt_l2cap_owner() };
-    if owner.is_null() {
-        return Err(ERR_STATE);
-    }
-    let token = unsafe { bt_alloc(core::mem::size_of::<u32>() as u32) } as *mut u32;
-    if token.is_null() {
-        return Err(ERR_ALLOC);
-    }
-    unsafe { token.write(r.generation) };
-    unsafe {
-        let _ = bt_queue_external(
-            owner,
-            tone_work,
-            bt_queue_free_addr(),
-            token.cast(),
-            TONE_TIMER_EVENT,
-        );
-    }
-    Ok(())
-}
-
-/// Starts immediately when the media channel is live, or reconnects a media
-/// channel that the peer closed after the previous tone. After the first
-/// accepted START, later tones continue on that live AVDTP stream rather than
-/// depending on a peer-specific SUSPEND/START round trip.
-pub fn play_tone(core: &mut Core) -> Result<(), i32> {
-    let r = runtime();
-    if r.media_timer_handle.load(Ordering::Acquire) != 0
-        || r.media_flags.load(Ordering::Acquire) & MEDIA_FLAG_EXTERNAL_STREAM != 0
-    {
-        return Err(ERR_MEDIA_STATE);
-    }
-    let source_state = core.source.state;
-    if source_state != SourceState::Open && source_state != SourceState::Streaming {
-        return Err(ERR_MEDIA_STATE);
-    }
-    match r.media_state.load(Ordering::Acquire) {
-        MEDIA_CONNECTED | MEDIA_COMPLETE if source_state == SourceState::Open => {
-            submit_tone_start(&mut core.source, &mut core.signaling_out)
-        }
-        MEDIA_CONNECTED | MEDIA_COMPLETE => {
-            r.media_state.store(MEDIA_STARTING, Ordering::Release);
-            let result = media_begin_tone(core);
-            if result == 0 { Ok(()) } else { Err(result) }
-        }
-        MEDIA_IDLE => {
-            r.media_flags
-                .fetch_or(MEDIA_FLAG_START_WHEN_CONNECTED, Ordering::AcqRel);
-            let result = media_submit_connect();
-            if result != 0 {
-                r.media_flags
-                    .fetch_and(!MEDIA_FLAG_START_WHEN_CONNECTED, Ordering::AcqRel);
-                return Err(result);
-            }
-            Ok(())
-        }
-        MEDIA_CONNECTING => {
-            r.media_flags
-                .fetch_or(MEDIA_FLAG_START_WHEN_CONNECTED, Ordering::AcqRel);
-            Ok(())
-        }
-        _ => Err(ERR_MEDIA_STATE),
-    }
-}
-
-fn submit_tone_start(source: &mut avdtp::Source, out: &mut [u8]) -> Result<(), i32> {
+fn submit_start(source: &mut avdtp::Source, out: &mut [u8]) -> Result<(), i32> {
     let r = runtime();
     let media_state = r.media_state.load(Ordering::Acquire);
     if (media_state != MEDIA_CONNECTED && media_state != MEDIA_COMPLETE)
@@ -1915,280 +2454,4 @@ fn submit_tone_start(source: &mut avdtp::Source, out: &mut [u8]) -> Result<(), i
         return Err(send);
     }
     Ok(())
-}
-
-/// Starts the media stream and the tone once START has been accepted. Runs
-/// under the core lock held by the caller.
-fn media_begin_tone(core: &mut Core) -> i32 {
-    let r = runtime();
-    if r.media_state.load(Ordering::Acquire) != MEDIA_STARTING {
-        return ERR_MEDIA_STATE;
-    }
-    // Validate that the negotiated SBC configuration has a matching resident
-    // frame. The source selects one fixed bitpool inside the peer's range.
-    let sbc = &core.source.selected_sbc;
-    // The test tone plays pre-encoded stereo frames; a joint-stereo
-    // negotiation can only serve live-audio streams.
-    if sbc.joint() {
-        r.last_error.store(ERR_AUDIO_CODEC, Ordering::Release);
-        return ERR_AUDIO_CODEC;
-    }
-    if sbc.frequency_channel != 0x22
-        || sbc.blocks_subbands_allocation != 0x15
-        || sbc.minimum_bitpool > sbc.maximum_bitpool
-    {
-        r.media_state.store(MEDIA_FAILED, Ordering::Release);
-        return ERR_MEDIA_STATE;
-    }
-    let mtu = r.media_mtu.load(Ordering::Acquire) as u16;
-    let packetizer = match media::TonePacketizer::new(mtu, sbc.maximum_bitpool) {
-        Ok(packetizer) => packetizer,
-        Err(_) => {
-            r.media_state.store(MEDIA_FAILED, Ordering::Release);
-            return ERR_MEDIA_PACKET;
-        }
-    };
-    core.packetizer = Some(packetizer);
-    r.media_state.store(MEDIA_STREAMING, Ordering::Release);
-    let startup_packets = core
-        .packetizer
-        .as_ref()
-        .map(|packetizer| packetizer.startup_packets(core.source.reported_delay_100us))
-        .unwrap_or(1);
-    let result = (|| {
-        for _ in 0..startup_packets {
-            let out = core.media_out.as_mut_slice();
-            let packet_len = match core.packetizer.as_mut() {
-                Some(packetizer) => match packetizer.write_packet(out) {
-                    Ok(len) => len,
-                    Err(_) => return ERR_MEDIA_PACKET,
-                },
-                None => return ERR_MEDIA_STATE,
-            };
-            let send = send_media(&out[..packet_len]);
-            if send != 0 {
-                return send;
-            }
-            if core.packetizer.as_ref().is_some_and(|p| p.is_complete()) {
-                break;
-            }
-        }
-        let complete = core.packetizer.as_ref().is_some_and(|p| p.is_complete());
-        sync_media_counters(core, r);
-        if complete {
-            media_schedule_finish(core)
-        } else {
-            let delay_ms = core
-                .packetizer
-                .as_mut()
-                .map(|packetizer| packetizer.startup_catchup_delay_ms(startup_packets))
-                .unwrap_or(1);
-            media_schedule_packet_after(delay_ms)
-        }
-    })();
-    if result != 0 {
-        r.media_state.store(MEDIA_FAILED, Ordering::Release);
-        r.last_error.store(result, Ordering::Release);
-    }
-    result
-}
-
-fn sync_media_counters(core: &mut Core, r: &Runtime) {
-    if let Some(packetizer) = core.packetizer.as_ref() {
-        r.media_packets_sent
-            .store(packetizer.packets_sent, Ordering::Release);
-        r.media_frames_sent
-            .store(packetizer.frames_sent, Ordering::Release);
-        r.media_packets_target
-            .store(packetizer.packets_target, Ordering::Release);
-        r.media_frames_per_packet
-            .store(packetizer.frames_per_packet as u32, Ordering::Release);
-        core.controller.model.details.packets_sent = packetizer.packets_sent;
-        core.controller.model.details.frames_sent = packetizer.frames_sent;
-        core.controller.model.details.bitpool = packetizer.bitpool;
-        core.controller.model.details.sbc_frequency_channel = 0x22;
-        core.controller.model.details.sbc_blocks_subbands_allocation = 0x15;
-    }
-}
-
-fn media_schedule_packet(core: &mut Core) -> i32 {
-    let Some(packetizer) = core.packetizer.as_mut() else {
-        return ERR_MEDIA_STATE;
-    };
-    media_schedule_packet_after(packetizer.next_delay_ms())
-}
-
-fn media_schedule_finish(core: &mut Core) -> i32 {
-    let r = runtime();
-    let Some(packetizer) = core.packetizer.as_mut() else {
-        return ERR_MEDIA_STATE;
-    };
-    let delay_ms = packetizer.presentation_drain_delay_ms(core.source.reported_delay_100us);
-    r.media_flags
-        .fetch_or(MEDIA_FLAG_FINISH_ON_TIMER, Ordering::AcqRel);
-    let result = media_schedule_packet_after(delay_ms);
-    if result != 0 {
-        r.media_flags
-            .fetch_and(!MEDIA_FLAG_FINISH_ON_TIMER, Ordering::AcqRel);
-    }
-    result
-}
-
-fn media_schedule_packet_after(delay_ms: u32) -> i32 {
-    let r = runtime();
-    if r.media_timer_handle.load(Ordering::Acquire) != 0
-        || r.media_state.load(Ordering::Acquire) != MEDIA_STREAMING
-    {
-        return ERR_MEDIA_STATE;
-    }
-    let owner = unsafe { bt_l2cap_owner() };
-    if owner.is_null() {
-        return ERR_MEDIA_TIMER;
-    }
-    let token =
-        unsafe { bt_alloc(core::mem::size_of::<MediaTimerToken>() as u32) } as *mut MediaTimerToken;
-    if token.is_null() {
-        return ERR_MEDIA_ALLOC;
-    }
-    let timer_generation = r.media_timer_generation.load(Ordering::Acquire);
-    unsafe {
-        token.write(MediaTimerToken {
-            generation: r.generation,
-            timer_generation,
-        });
-    }
-    let handle = unsafe {
-        bt_timer_add(
-            owner,
-            delay_ms.max(1),
-            MEDIA_TIMER_EVENT,
-            media_timer_callback as *const () as *mut core::ffi::c_void,
-            token as *mut core::ffi::c_void,
-            MEDIA_TIMER_TAG.as_ptr(),
-            1,
-        )
-    };
-    if handle == 0 {
-        unsafe { bt_free(token as *mut core::ffi::c_void) };
-        return ERR_MEDIA_TIMER;
-    }
-    if r.media_timer_handle
-        .compare_exchange(0, handle, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        let mut duplicate = handle;
-        unsafe { bt_timer_cancel(&mut duplicate) };
-        return ERR_MEDIA_STATE;
-    }
-    if r.media_timer_generation.load(Ordering::Acquire) != timer_generation
-        && r.media_timer_handle
-            .compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    {
-        let mut stale = handle;
-        unsafe { bt_timer_cancel(&mut stale) };
-    }
-    0
-}
-
-extern "C" fn media_timer_retry_work(
-    _owner_valid: i32,
-    event: i32,
-    argument: *mut core::ffi::c_void,
-) -> i32 {
-    media_timer_callback_impl(1, event, argument, true)
-}
-
-extern "C" fn media_timer_callback(
-    owner_valid: i32,
-    event: i32,
-    argument: *mut core::ffi::c_void,
-) -> i32 {
-    media_timer_callback_impl(owner_valid, event, argument, false)
-}
-
-fn media_timer_callback_impl(
-    owner_valid: i32,
-    event: i32,
-    argument: *mut core::ffi::c_void,
-    blocking: bool,
-) -> i32 {
-    let r = runtime();
-    if argument.is_null() {
-        r.media_state.store(MEDIA_FAILED, Ordering::Release);
-        return 0;
-    }
-    let token = argument as *const MediaTimerToken;
-    if unsafe { (*token).generation } != r.generation
-        || unsafe { (*token).timer_generation } != r.media_timer_generation.load(Ordering::Acquire)
-    {
-        unsafe { bt_free(argument) };
-        return 0;
-    }
-    let dispatch = |core: &mut Core| {
-        r.media_timer_handle.store(0, Ordering::Release);
-        if owner_valid == 0
-            || event != MEDIA_TIMER_EVENT as i32
-            || r.media_state.load(Ordering::Acquire) != MEDIA_STREAMING
-            || core.source.state != SourceState::Streaming
-        {
-            return ERR_MEDIA_STATE;
-        }
-        if r.media_flags
-            .fetch_and(!MEDIA_FLAG_FINISH_ON_TIMER, Ordering::AcqRel)
-            & MEDIA_FLAG_FINISH_ON_TIMER
-            != 0
-        {
-            return media_complete_tone(core);
-        }
-        let out = core.media_out.as_mut_slice();
-        let packet_len = match core.packetizer.as_mut() {
-            Some(packetizer) => match packetizer.write_packet(out) {
-                Ok(len) => len,
-                Err(_) => return ERR_MEDIA_PACKET,
-            },
-            None => return ERR_MEDIA_STATE,
-        };
-        let send = send_media(&out[..packet_len]);
-        if send != 0 {
-            return send;
-        }
-        let complete = core.packetizer.as_ref().is_some_and(|p| p.is_complete());
-        sync_media_counters(core, r);
-        if complete {
-            media_schedule_finish(core)
-        } else {
-            media_schedule_packet(core)
-        }
-    };
-    let result = try_with_core(dispatch);
-    if let Some(result) = result {
-        unsafe { bt_free(argument) };
-        if result != 0 {
-            r.media_state.store(MEDIA_FAILED, Ordering::Release);
-        }
-        return 0;
-    }
-    if !blocking
-        && owner_valid != 0
-        && queue_owned_callback(media_timer_retry_work, MEDIA_TIMER_EVENT, argument)
-    {
-        return 0;
-    }
-    unsafe { bt_free(argument) };
-    r.last_error.store(ERRNO_EBUSY, Ordering::Release);
-    r.media_state.store(MEDIA_FAILED, Ordering::Release);
-    0
-}
-
-/// Completes one tone while leaving the accepted AVDTP stream active. Reusing
-/// the stream avoids depending on peer-specific SUSPEND response timing and is
-/// the same lifecycle needed by a later continuous music producer.
-fn media_complete_tone(core: &mut Core) -> i32 {
-    let r = runtime();
-    core.packetizer = None;
-    r.media_state.store(MEDIA_COMPLETE, Ordering::Release);
-    core.controller.model.stream = StreamState::Open;
-    core.controller.model.touch();
-    0
 }

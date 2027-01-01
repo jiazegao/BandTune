@@ -25,10 +25,12 @@ const AVRCP_OPERATION_FORWARD: u8 = 0x4b;
 const AVRCP_OPERATION_BACKWARD: u8 = 0x4c;
 const BLUETOOTH_SIG_COMPANY_ID: [u8; 3] = [0x00, 0x19, 0x58];
 const PDU_GET_CAPABILITIES: u8 = 0x10;
+const PDU_GET_PLAY_STATUS: u8 = 0x30;
 const PDU_REGISTER_NOTIFICATION: u8 = 0x31;
 const PDU_SET_ABSOLUTE_VOLUME: u8 = 0x50;
 const CAPABILITY_COMPANY_ID: u8 = 0x02;
 const CAPABILITY_EVENTS_SUPPORTED: u8 = 0x03;
+const EVENT_PLAYBACK_STATUS_CHANGED: u8 = 0x01;
 const EVENT_VOLUME_CHANGED: u8 = 0x0d;
 const NO_TRANSACTION: u8 = 0xff;
 
@@ -62,6 +64,16 @@ pub enum MediaControl {
     Previous,
 }
 
+/// What the headphones are told about the music.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PlaybackStatus {
+    #[default]
+    Stopped = 0,
+    Playing = 1,
+    Paused = 2,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     None,
@@ -87,6 +99,10 @@ pub struct Controller {
     notification_transaction: u8,
     notification_registered: bool,
     target_notification_transaction: u8,
+    /// None: not offered, and requests about it are refused.
+    playback: Option<PlaybackStatus>,
+    playback_transaction: u8,
+    playback_watched: bool,
 }
 
 impl Default for Controller {
@@ -105,6 +121,9 @@ impl Controller {
             notification_transaction: NO_TRANSACTION,
             notification_registered: false,
             target_notification_transaction: NO_TRANSACTION,
+            playback: None,
+            playback_transaction: NO_TRANSACTION,
+            playback_watched: false,
         }
     }
 
@@ -153,6 +172,43 @@ impl Controller {
             AVC_CHANGED,
             PDU_REGISTER_NOTIFICATION,
             &[EVENT_VOLUME_CHANGED, volume],
+            out,
+        )
+    }
+
+    /// Offers to tell this peer whether music plays. For a new connection.
+    pub fn offer_playback(&mut self, status: PlaybackStatus) {
+        self.playback = Some(status);
+    }
+
+    /// The peer has asked whether music plays, so its buttons fit the state.
+    pub fn playback_watched(&self) -> bool {
+        self.playback_watched
+    }
+
+    /// Answers the length of the message to send; 0 if there is nothing to tell.
+    pub fn playback_changed(
+        &mut self,
+        status: PlaybackStatus,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if self.state == State::Disconnected {
+            return Err(Error::State);
+        }
+        if self.playback.is_none() || self.playback == Some(status) {
+            return Ok(0);
+        }
+        self.playback = Some(status);
+        if self.playback_transaction == NO_TRANSACTION {
+            return Ok(0);
+        }
+        let transaction = self.playback_transaction;
+        self.playback_transaction = NO_TRANSACTION;
+        self.response(
+            transaction,
+            AVC_CHANGED,
+            PDU_REGISTER_NOTIFICATION,
+            &[EVENT_PLAYBACK_STATUS_CHANGED, status as u8],
             out,
         )
     }
@@ -367,13 +423,41 @@ impl Controller {
                 Ok(Event::PeerCommand(len))
             }
             (0x01, PDU_GET_CAPABILITIES, [CAPABILITY_EVENTS_SUPPORTED]) => {
+                let events: &[u8] = if self.playback.is_some() {
+                    &[
+                        CAPABILITY_EVENTS_SUPPORTED,
+                        2,
+                        EVENT_PLAYBACK_STATUS_CHANGED,
+                        EVENT_VOLUME_CHANGED,
+                    ]
+                } else {
+                    &[CAPABILITY_EVENTS_SUPPORTED, 1, EVENT_VOLUME_CHANGED]
+                };
+                let len = self.response(transaction, AVC_STABLE, pdu, events, out)?;
+                Ok(Event::PeerCommand(len))
+            }
+            (
+                AVC_NOTIFY,
+                PDU_REGISTER_NOTIFICATION,
+                [EVENT_PLAYBACK_STATUS_CHANGED, _, _, _, _],
+            ) if let Some(status) = self.playback => {
+                self.playback_transaction = transaction;
+                self.playback_watched = true;
                 let len = self.response(
                     transaction,
-                    AVC_STABLE,
+                    AVC_INTERIM,
                     pdu,
-                    &[CAPABILITY_EVENTS_SUPPORTED, 1, EVENT_VOLUME_CHANGED],
+                    &[EVENT_PLAYBACK_STATUS_CHANGED, status as u8],
                     out,
                 )?;
+                Ok(Event::PeerCommand(len))
+            }
+            (0x01, PDU_GET_PLAY_STATUS, []) if let Some(status) = self.playback => {
+                self.playback_watched = true;
+                // Length and position are not told: all ones, as the profile says.
+                let mut answer = [0xff; 9];
+                answer[8] = status as u8;
+                let len = self.response(transaction, AVC_STABLE, pdu, &answer, out)?;
                 Ok(Event::PeerCommand(len))
             }
             (AVC_CONTROL, PDU_SET_ABSOLUTE_VOLUME, [volume]) if *volume <= MAX_VOLUME => {

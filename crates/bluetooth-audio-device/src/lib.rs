@@ -1,18 +1,13 @@
-//! Exact-target device archive for the Canopus headphone manager.
+//! The music player as a Canopus module for the Xiaomi Smart Band 10 with firmware 3.1.33.
+//! It can only be built for the band; everything that needs no band is in the other crates.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod module;
-
-#[cfg(any(feature = "device", test))]
-mod app_registration;
-
-#[cfg(feature = "device")]
-pub mod target;
+mod target;
 
 pub use module::*;
 
-#[cfg(not(test))]
 #[panic_handler]
 fn canopus_panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}

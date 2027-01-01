@@ -149,3 +149,13 @@ fn comes_before(left: &DiscoveredDevice, right: &DiscoveredDevice) -> bool {
         _ => left.address.0 < right.address.0,
     }
 }
+
+/// A number for found headphones that stays the same while they change their place in the
+/// list. Its lower 24 bits are enough to tell a handful of them apart.
+pub fn device_key(address: crate::Address) -> u32 {
+    let mut hash = 0x811C_9DC5_u32;
+    for byte in address.0 {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    hash | 0x8000_0000
+}

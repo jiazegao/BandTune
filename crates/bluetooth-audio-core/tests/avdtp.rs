@@ -1,4 +1,4 @@
-use canopus_bluetooth_audio_core::avdtp::{Source, State};
+use canopus_bluetooth_audio_core::avdtp::{SbcConfig, SbcPolicy, Source, State};
 
 #[test]
 fn negotiates_audio_sink_and_sbc_441_stereo() {
@@ -384,4 +384,112 @@ fn a_refused_start_leaves_the_stream_open() {
     assert_eq!(source.last_reject, (0x07, 0x31));
     // A later START goes out normally.
     assert!(source.start(&mut out).is_ok());
+}
+
+/// Runs discovery and the capability answer `caps` through a source that uses
+/// `policy`, and returns what it agreed to.
+fn agreed(policy: SbcPolicy, caps: [u8; 4]) -> SbcConfig {
+    let mut source = Source::with_policy(1, policy);
+    let mut out = [0u8; 64];
+    source.connected(&mut out).unwrap();
+    source.receive(&[0x02, 0x01, 0x08, 0x08], &mut out).unwrap();
+    let [channel, shape, low, high] = caps;
+    let packet = [0x12, 0x0c, 1, 0, 7, 6, 0, 0, channel, shape, low, high];
+    source.receive(&packet, &mut out).unwrap();
+    // What goes out in SET_CONFIGURATION is what the source remembers.
+    let sbc = source.selected_sbc;
+    assert_eq!(out[10], sbc.frequency_channel);
+    assert_eq!(out[13], sbc.maximum_bitpool);
+    sbc
+}
+
+#[test]
+fn the_policy_decides_the_cap_and_the_preferred_channel_mode() {
+    let every_mode = [0x3f, 0xff, 2, 53];
+    let standard = agreed(SbcPolicy::STANDARD, every_mode);
+    assert_eq!(
+        (standard.frequency_channel, standard.maximum_bitpool),
+        (0x22, 39)
+    );
+
+    let full = SbcPolicy {
+        maximum_bitpool: 53,
+        prefer_joint: false,
+    };
+    let plain = agreed(full, every_mode);
+    assert_eq!((plain.frequency_channel, plain.maximum_bitpool), (0x22, 53));
+
+    let joint = SbcPolicy {
+        prefer_joint: true,
+        ..full
+    };
+    let first = agreed(joint, every_mode);
+    assert_eq!((first.frequency_channel, first.maximum_bitpool), (0x21, 53));
+    // A sink without joint stereo still gets plain stereo, and its own limit.
+    let fallback = agreed(joint, [0x22, 0xff, 2, 45]);
+    assert_eq!(
+        (fallback.frequency_channel, fallback.maximum_bitpool),
+        (0x22, 45)
+    );
+}
+
+/// A running stream on a sink whose first SEP is AAC.
+fn streaming(out: &mut [u8]) -> Source {
+    let mut source = Source::new(1);
+    open_with_aac_first_sink(&mut source, out);
+    source.media_connected = true;
+    source.start(out).unwrap();
+    let accept = [out[0] & 0xf0 | 0x02, 0x07];
+    source.receive(&accept, out).unwrap();
+    assert_eq!(source.state, State::Streaming);
+    source
+}
+
+#[test]
+fn an_unanswered_suspend_leaves_the_stream_running() {
+    let mut out = [0u8; 64];
+    let mut source = streaming(&mut out);
+    source.suspend(&mut out).unwrap();
+    let late = [out[0] & 0xf0 | 0x02, 0x09];
+    source.suspend_unanswered();
+    assert_eq!(source.state, State::Streaming);
+    // The answer still arrives: the sink did pause, so the next song needs START.
+    assert_eq!(source.receive(&late, &mut out).unwrap(), 0);
+    assert_eq!(source.state, State::Open);
+    assert!(source.start(&mut out).is_ok());
+}
+
+#[test]
+fn both_sides_may_suspend_at_once() {
+    let mut out = [0u8; 64];
+    let mut source = streaming(&mut out);
+    source.suspend(&mut out).unwrap();
+    let ours = out[0] & 0xf0;
+    let n = source.receive(&[0x90, 0x09, 0x04], &mut out).unwrap();
+    assert_eq!(&out[..n], &[0x92, 0x09]);
+    assert_eq!(source.state, State::Open);
+    // The sink refuses ours, because the stream is no longer running.
+    source
+        .receive(&[ours | 0x03, 0x09, 0x08, 0x31], &mut out)
+        .unwrap();
+    assert_eq!(source.state, State::Open);
+    assert!(source.start(&mut out).is_ok());
+}
+
+#[test]
+fn a_closed_stream_can_be_set_up_again() {
+    for signal in [0x08, 0x0a] {
+        let mut out = [0u8; 64];
+        let mut source = streaming(&mut out);
+        assert!(source.reopen(&mut out).is_err());
+        let n = source.receive(&[0x90, signal, 0x04], &mut out).unwrap();
+        assert_eq!(&out[..n], &[0x92, signal]);
+        assert_eq!((source.state, source.media_connected), (State::Idle, false));
+        let n = source.reopen(&mut out).unwrap();
+        assert_eq!((n, out[1]), (2, 0x01));
+        assert_eq!(source.state, State::Discovering);
+        let found = [out[0] & 0xf0 | 0x02, 0x01, 0x08, 0x08];
+        source.receive(&found, &mut out).unwrap();
+        assert_eq!(source.state, State::ReadingCapabilities);
+    }
 }

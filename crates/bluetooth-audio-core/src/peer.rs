@@ -3,9 +3,10 @@
 use crate::{Address, BondState, DeviceName, Peer, discovery::DEVICE_NAME_CAPACITY};
 
 pub const RECORD_SIZE: usize = 84;
-const MAGIC: &[u8; 4] = b"BAP1";
+pub const MAGIC: &[u8; 4] = b"BAP1";
 
-fn checksum(bytes: &[u8]) -> u32 {
+/// Also the one of the file with the volumes.
+pub fn checksum(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c_9dc5u32, |hash, byte| {
         (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
     })

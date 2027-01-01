@@ -1,22 +1,13 @@
 //! Fixed-size per-headset absolute-volume persistence.
 
-use canopus_target_private::{
-    O_RDONLY, nuttx_close, nuttx_create, nuttx_open, nuttx_read, nuttx_rename, nuttx_unlink,
-    nuttx_write,
-};
-
+use super::files::{VOLUME, VOLUME_NEW, read_all, read_back, replace, write_all};
 use super::runtime::{target_load, target_matches};
 
-const PATH: &[u8] = b"/data/canopus_btaudio_volume.bin\0";
-const TEMP_PATH: &[u8] = b"/data/canopus_btaudio_volume.tmp\0";
 const MAGIC: [u8; 4] = *b"BAV2";
 const RECORDS: usize = 8;
 const HEADER_SIZE: usize = 8;
 const RECORD_SIZE: usize = 8;
 const FILE_SIZE: usize = HEADER_SIZE + RECORDS * RECORD_SIZE + 4;
-const O_WRONLY: i32 = 2;
-const O_CREAT: i32 = 4;
-const FILE_MODE: u32 = 0o600;
 
 static mut SELECTED_ADDRESS: [u8; 6] = [0; 6];
 static mut SELECTED_VOLUME: u8 = 0x7f;
@@ -35,28 +26,23 @@ fn checksum(bytes: &[u8]) -> u32 {
 }
 
 fn read_file(out: &mut [u8; FILE_SIZE]) -> bool {
-    let fd = unsafe { nuttx_open(PATH.as_ptr(), O_RDONLY) };
-    if fd < 0 {
-        return false;
-    }
-    let read = unsafe { nuttx_read(fd, out.as_mut_ptr().cast(), FILE_SIZE as u32) };
-    unsafe { nuttx_close(fd) };
-    if read != FILE_SIZE as i32 || out[..4] != MAGIC || out[4] != 2 {
-        return false;
-    }
-    let stored = u32::from_le_bytes(out[FILE_SIZE - 4..].try_into().unwrap_or([0; 4]));
-    stored == checksum(&out[..FILE_SIZE - 4])
+    read_back(VOLUME, VOLUME_NEW, |fd| {
+        let whole = read_all(fd, out) == FILE_SIZE as i32 && out[..4] == MAGIC && out[4] == 2;
+        let (bytes, sum) = out.split_at(FILE_SIZE - 4);
+        whole && checksum(bytes).to_le_bytes() == *sum
+    })
 }
 
-/// Older module versions already kept the most recently used address here.
-/// Restore a reconnect target on upgrade before the new peer file exists.
-pub fn last_address() -> Option<[u8; 6]> {
-    let mut file = [0u8; FILE_SIZE];
-    if !read_file(&mut file) || file[5] == 0 || file[HEADER_SIZE + 6] > 0x7f {
-        return None;
+/// The addresses of all headphones whose volume is known: those that were connected before.
+pub fn known() -> [Option<[u8; 6]>; RECORDS] {
+    let (mut file, mut out) = ([0; FILE_SIZE], [None; RECORDS]);
+    if read_file(&mut file) {
+        let records = file[HEADER_SIZE..].chunks_exact(RECORD_SIZE);
+        for (to, record) in out.iter_mut().zip(records).take(file[5].into()) {
+            *to = record[..6].try_into().ok();
+        }
     }
-    let address: [u8; 6] = file[HEADER_SIZE..HEADER_SIZE + 6].try_into().ok()?;
-    (address != [0; 6]).then_some(address)
+    out
 }
 
 pub fn select(address: [u8; 6], fallback: u8) -> u8 {
@@ -115,22 +101,29 @@ pub fn mark_target_pending(volume: u8) {
     }
 }
 
-pub fn flush_pending() -> bool {
-    let (address, volume) = unsafe {
-        if !PENDING_DIRTY {
-            return true;
-        }
-        (PENDING_ADDRESS, PENDING_VOLUME)
-    };
-    if !target_matches(address) || !store(address, volume) {
-        return false;
+/// The headphones' address and their volume.
+pub type Volume = ([u8; 6], u8);
+
+/// What [`write`] wrote last. For the page alone.
+static mut WRITTEN: Option<Volume> = None;
+
+/// The volume that is not in the file yet. With the core.
+pub fn unsaved() -> Option<Volume> {
+    let (volume, dirty) = unsafe { ((PENDING_ADDRESS, PENDING_VOLUME), PENDING_DIRTY) };
+    (dirty && unsafe { WRITTEN } != Some(volume) && target_matches(volume.0)).then_some(volume)
+}
+
+/// Saves it. Without the core: another task can block the storage for a second, and
+/// the music must not wait for the page. On the page's task.
+pub fn write(volume: Volume) -> bool {
+    if super::player_ui::forgets() {
+        return true;
     }
-    unsafe {
-        if PENDING_ADDRESS == address && PENDING_VOLUME == volume {
-            PENDING_DIRTY = false;
-        }
+    let done = store(volume.0, volume.1);
+    if done {
+        unsafe { WRITTEN = Some(volume) };
     }
-    true
+    done
 }
 
 fn store(address: [u8; 6], volume: u8) -> bool {
@@ -163,21 +156,5 @@ fn store(address: [u8; 6], volume: u8) -> bool {
     file[5] = count as u8;
     let sum = checksum(&file[..FILE_SIZE - 4]);
     file[FILE_SIZE - 4..].copy_from_slice(&sum.to_le_bytes());
-
-    unsafe { nuttx_unlink(TEMP_PATH.as_ptr()) };
-    let fd = unsafe { nuttx_create(TEMP_PATH.as_ptr(), O_WRONLY | O_CREAT, FILE_MODE) };
-    if fd < 0 {
-        return false;
-    }
-    let written = unsafe { nuttx_write(fd, file.as_ptr().cast(), FILE_SIZE as u32) };
-    let closed = unsafe { nuttx_close(fd) };
-    if written != FILE_SIZE as i32 || closed != 0 {
-        unsafe { nuttx_unlink(TEMP_PATH.as_ptr()) };
-        return false;
-    }
-    if unsafe { nuttx_rename(TEMP_PATH.as_ptr(), PATH.as_ptr()) } != 0 {
-        unsafe { nuttx_unlink(TEMP_PATH.as_ptr()) };
-        return false;
-    }
-    true
+    replace(VOLUME, VOLUME_NEW, |fd| write_all(fd, &file))
 }

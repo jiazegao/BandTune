@@ -6,17 +6,17 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
 };
 
+use band10_firmware::*;
 use canopus_bluetooth_audio_core::{
-    audio_input::{
-        FORMAT_MP3, FormatV1, STATE_BUFFERING, STATE_DRAINING, STATE_PAUSED, STATE_PLAYING,
+    audio_input::{STATE_BUFFERING, STATE_DRAINING, STATE_PLAYING},
+    media::{
+        FRAME_SAMPLES, MAX_FRAMES_PER_PACKET, Pace, PacketClock, SAMPLE_RATE, StreamPacketizer,
     },
-    media::{FRAME_SAMPLES, MAX_FRAMES_PER_PACKET, Pace, PacketClock, StreamPacketizer},
     mp3::{MIN_DECODE_INPUT, Mp3ByteStream, StreamProgress},
 };
-use canopus_target_private::*;
 
 use super::{
-    audio_device,
+    input::{self, Buffer},
     runtime::{
         Core, ERR_AUDIO_CODEC, ERR_AUDIO_DECODE, ERR_AUDIO_QUEUE, ERR_MEDIA_ALLOC, ERR_MEDIA_STATE,
         ERRNO_EBUSY, MEDIA_COMPLETE, MEDIA_STREAMING, runtime,
@@ -27,55 +27,26 @@ use super::{
 
 const AUDIO_TIMER_EVENT: u8 = 10;
 const AUDIO_TIMER_TAG: &[u8] = b"A2DPA\0";
-const WORK_START: u8 = 1;
-const WORK_WAKE: u8 = 2;
-const WORK_PAUSE: u8 = 3;
-const WORK_RESUME: u8 = 4;
-const WORK_STOP: u8 = 5;
-const WORK_DRAIN: u8 = 6;
-const WORK_FLUSH: u8 = 7;
-const WORK_CLOSE: u8 = 8;
-const WORK_TEST_PREPARE: u8 = 9;
-const WORK_TEST_DECODE_PREPARE: u8 = 10;
+const WAKE_EVENT: u8 = 2;
 const INGEST_CHUNK: usize = 512;
-const LONG_TEST_PREBUFFER: usize = MIN_DECODE_INPUT;
-const LONG_TEST_REFILL_LOW_WATER: usize = MIN_DECODE_INPUT;
-const LONG_TEST_REFILL_TARGET: usize = 4 * 1024;
-const DECODE_ONLY_STEP_DELAY_MS: u32 = 1;
+/// What the stream wants to have of a song before it starts.
+pub const PREBUFFER: usize = MIN_DECODE_INPUT;
+/// With less of the song than this it takes in more, and then so much.
+const REFILL_LOW_WATER: usize = MIN_DECODE_INPUT;
+const REFILL_TARGET: usize = 4 * 1024;
 /// Packets one pump may send when the stream is behind real time. The flow window
 /// (`MAX_MEDIA_TX_OUTSTANDING`) usually stops a catch-up sooner; this bounds the decode and
 /// encode work one callback does on the Bluetooth owner thread.
 const MAX_PACKETS_PER_PUMP: usize = 3;
 /// A small, bounded runway of actual music in the sink. Startup silence can already have played
 /// out while the stream was being prepared; a just-in-time music pacer has no margin after that.
+/// The player's listener can have more, see `rate::reserve_ms`.
 const MUSIC_LEAD_MS: u32 = 80;
 const MAX_DECODED_PCM_FRAMES: usize = 1152;
 const PCM_FRAME_CAPACITY: usize =
     MAX_DECODED_PCM_FRAMES + MAX_FRAMES_PER_PACKET as usize * FRAME_SAMPLES as usize - 1;
 const PCM_SAMPLES: usize = 2 * PCM_FRAME_CAPACITY;
 const SILENCE_PCM: [i16; 256] = [0; 256];
-const LONG_TEST_AUDIO_PATH: &[u8] = b"/data/canopus/tmp_btaudio_module_long_audio_test.mp3\0";
-
-pub const AUDIO_STAGE_IDLE: u32 = 0;
-pub const AUDIO_STAGE_QUEUED: u32 = 1;
-pub const AUDIO_STAGE_PREBUFFER: u32 = 2;
-pub const AUDIO_STAGE_AVDTP_START: u32 = 3;
-pub const AUDIO_STAGE_DECODE: u32 = 4;
-pub const AUDIO_STAGE_PCM_READY: u32 = 5;
-pub const AUDIO_STAGE_SBC: u32 = 6;
-pub const AUDIO_STAGE_RTP: u32 = 7;
-pub const AUDIO_STAGE_DRAINING: u32 = 8;
-pub const AUDIO_STAGE_COMPLETE: u32 = 9;
-pub const AUDIO_STAGE_FAILED: u32 = 10;
-pub const AUDIO_STAGE_DECODE_ONLY: u32 = 11;
-
-#[repr(C)]
-struct WorkToken {
-    runtime_generation: u32,
-    audio_generation: u32,
-    command: u32,
-    attempts: u32,
-}
 
 #[repr(C)]
 struct TimerToken {
@@ -95,6 +66,8 @@ struct Pipeline {
     encoder_ready: bool,
     packetizer: MaybeUninit<StreamPacketizer>,
     packetizer_ready: bool,
+    /// `packetizer` has been written; its counters stay valid between songs.
+    numbered: bool,
     session_generation: u32,
     marker: bool,
     clock: PacketClock,
@@ -109,38 +82,193 @@ static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 static FLOW_WAIT_TIMER: AtomicBool = AtomicBool::new(false);
 static WAKE_RUNTIME_GENERATION: AtomicU32 = AtomicU32::new(0);
 static WAKE_AUDIO_GENERATION: AtomicU32 = AtomicU32::new(0);
-static AUDIO_STAGE: AtomicU32 = AtomicU32::new(AUDIO_STAGE_IDLE);
-static LONG_TEST_FD: AtomicI32 = AtomicI32::new(-1);
-static LONG_TEST_OWNS_INPUT: AtomicBool = AtomicBool::new(false);
-static LONG_TEST_DECODE_ONLY: AtomicBool = AtomicBool::new(false);
-static TEST_STARTED_MS: AtomicU32 = AtomicU32::new(0);
-static TEST_ELAPSED_MS: AtomicU32 = AtomicU32::new(0);
-static DECODE_CPU_MS: AtomicU32 = AtomicU32::new(0);
-static STARTUP_MS: AtomicU32 = AtomicU32::new(0);
-static QUEUE_LATENCY_MS: AtomicU32 = AtomicU32::new(0);
-static PREPARE_CPU_MS: AtomicU32 = AtomicU32::new(0);
-static AVDTP_STARTED_MS: AtomicU32 = AtomicU32::new(0);
-static AVDTP_WAIT_MS: AtomicU32 = AtomicU32::new(0);
+/// The player's song has not come to its end yet.
+static SONG_GOES_ON: AtomicBool = AtomicBool::new(false);
+/// The decoder ran out of bytes before the song's end.
+static SONG_IS_LATE: AtomicBool = AtomicBool::new(false);
+/// A song has the input buffer.
+static SONG_HAS_INPUT: AtomicBool = AtomicBool::new(false);
 static PACING_LAG_MS: AtomicU32 = AtomicU32::new(0);
+/// How often the headphones ran out of sound, because the radio or the song file stalled.
+static GAPS: AtomicU32 = AtomicU32::new(0);
+/// Samples of the song, for each ear, that were sent since it was opened.
+static SAMPLES_SENT: AtomicU32 = AtomicU32::new(0);
+static LAST_PACKET_MS: AtomicU32 = AtomicU32::new(0);
+/// How much music the headphones had been sent ahead of time, right after the last packet. Below
+/// 0: they should have got more by then.
+static AHEAD_MS: AtomicI32 = AtomicI32::new(0);
+/// How often they have begun anew with nothing.
+static EMPTIED: AtomicU32 = AtomicU32::new(0);
+/// How much of the reserve they hold, so without the packets that are still on this side of the
+/// radio, when the last packet was due.
+static RESERVE_MS: AtomicU32 = AtomicU32::new(0);
+/// The least of it since it was full, and whether it was. `u32::MAX`: never yet.
+static LOWEST_RESERVE_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static RESERVE_WAS_FULL: AtomicBool = AtomicBool::new(false);
+/// What [`falls_behind`] found the last time.
+static READY_BEFORE_MS: AtomicU32 = AtomicU32::new(0);
+/// How long the last packet sounds.
+static PACKET_MS: AtomicU32 = AtomicU32::new(0);
+/// The headphones have just started the stream and hold no sound yet.
+static STREAM_FRESH: AtomicBool = AtomicBool::new(true);
+/// How often the stream was started anew for this song without any music since. A radio
+/// may need long after every start; without an end the song would never begin.
+static ANEW: AtomicU32 = AtomicU32::new(0);
+const ANEW_MAX: u32 = 3;
 
-pub fn diagnostic_stage() -> u32 {
-    AUDIO_STAGE.load(Ordering::Acquire)
+/// Call when the headphones have accepted START.
+pub fn stream_started() {
+    STREAM_FRESH.store(true, Ordering::Release);
+    LAST_PACKET_MS.store(monotonic_ms().unwrap_or(0), Ordering::Release);
+    nothing_ahead();
+    transport::air_anew();
 }
 
-/// Longest the pacer has been behind real time since the stream began.
+/// The headphones hold no music any more, or throw it away.
+fn nothing_ahead() {
+    {
+        EMPTIED.fetch_add(1, Ordering::AcqRel);
+        AHEAD_MS.store(0, Ordering::Release);
+        RESERVE_MS.store(0, Ordering::Release);
+        RESERVE_WAS_FULL.store(false, Ordering::Release);
+    }
+}
+
+/// They are being silenced for another song.
+pub fn hushed() {
+    nothing_ahead();
+}
+
+/// How much music the headphones have been sent that they cannot have played yet. The silence
+/// from the start of the stream, which they hold back all the time, is not in it.
+pub fn ahead_ms() -> u32 {
+    left_ms(0)
+}
+
+fn left_ms(delay_ms: u32) -> u32 {
+    let since = monotonic_ms().map_or(0, |now| {
+        now.wrapping_sub(LAST_PACKET_MS.load(Ordering::Acquire))
+    });
+    let held = i64::from(AHEAD_MS.load(Ordering::Acquire)) + i64::from(delay_ms);
+    (held - i64::from(since)).max(0) as u32
+}
+
+/// Changes whenever the headphones have thrown away what they held.
+pub fn times_emptied() -> u32 {
+    EMPTIED.load(Ordering::Acquire)
+}
+
+/// How much of everything that was sent has not been heard yet, by headphones that hold back
+/// `delay_ms` all the time. From any task.
+pub fn unheard_ms(delay_ms: u32) -> u32 {
+    left_ms(delay_ms).max(transport::packets_waiting() * PACKET_MS.load(Ordering::Acquire))
+}
+
+/// The same without what has not left for them yet, also while nothing is due.
+pub fn ready_ms() -> u32 {
+    let waiting = transport::packets_here() * PACKET_MS.load(Ordering::Acquire);
+    ahead_ms().saturating_sub(waiting)
+}
+
+/// The radio carries less than the music needs: the headphones have next to nothing left, or the
+/// reserve shrinks. Headphones that are full make it wait, too, but then the reserve stays, up to
+/// the few packets that the chip reports at once. Once a second, right after a packet, with what
+/// the headphones hold back all the time.
+pub fn falls_behind(delay_ms: u32) -> bool {
+    let waiting = transport::packets_here() * PACKET_MS.load(Ordering::Acquire);
+    let left = left_ms(delay_ms).saturating_sub(waiting);
+    let ready = ready_ms();
+    let before = READY_BEFORE_MS.swap(ready, Ordering::AcqRel);
+    let shrinks = ready < 500 && ready + 100 < before;
+    !transport::media_flow_available() && (left < 40 || shrinks)
+}
+
+/// How long the headphones can do without a packet and still be listening.
+fn patience_ms() -> u32 {
+    let ahead = AHEAD_MS.load(Ordering::Acquire).max(0) as u32;
+    (PacketClock::CATCH_UP_LIMIT_MS + ahead).min(PacketClock::ASLEEP_MS)
+}
+
+/// Notes how much is in the headphones, whenever a packet is due.
+fn note_reserve(ahead_ms: u32, packet_ms: u32) {
+    let reserve = ahead_ms.saturating_sub(transport::packets_here() * packet_ms);
+    PACKET_MS.store(packet_ms, Ordering::Release);
+    RESERVE_MS.store(reserve, Ordering::Release);
+    // Within a few packets of what it should be.
+    if reserve + 4 * packet_ms >= super::rate::reserve_ms() {
+        RESERVE_WAS_FULL.store(true, Ordering::Release);
+    }
+    if RESERVE_WAS_FULL.load(Ordering::Acquire) {
+        LOWEST_RESERVE_MS.fetch_min(reserve, Ordering::AcqRel);
+    }
+}
+
+/// How much music the headphones hold ready now, and the least of it since it was full for the
+/// first time.
+pub fn reserve() -> (u32, Option<u32>) {
+    let lowest = LOWEST_RESERVE_MS.load(Ordering::Acquire);
+    (
+        RESERVE_MS.load(Ordering::Acquire),
+        (lowest != u32::MAX).then_some(lowest),
+    )
+}
+
+/// How far the reserve has sunk at most. The little ups and downs do not count.
+pub fn deepest_dip_ms() -> u32 {
+    let lowest = reserve().1.unwrap_or(u32::MAX);
+    let dip = super::rate::reserve_ms().saturating_sub(lowest);
+    if dip < 100 { 0 } else { dip }
+}
+
+/// The listener chose another size, or there are other headphones.
+pub fn forget_reserve() {
+    LOWEST_RESERVE_MS.store(u32::MAX, Ordering::Release);
+    RESERVE_WAS_FULL.store(false, Ordering::Release);
+}
+
+/// The headphones are still playing what came before: the next song simply goes
+/// on, because more silence up front would pile up as delay in them. Otherwise they
+/// wait for the first packet from now on.
+fn stream_is_running() -> bool {
+    let now = monotonic_ms();
+    if STREAM_FRESH.swap(false, Ordering::AcqRel) {
+        LAST_PACKET_MS.store(now.unwrap_or(0), Ordering::Release);
+        return false;
+    }
+    now.is_some_and(|now| now.wrapping_sub(LAST_PACKET_MS.load(Ordering::Acquire)) < patience_ms())
+}
+
+/// The stream runs, but has carried no music for so long that the headphones may
+/// have stopped listening.
+pub fn went_quiet() -> bool {
+    !STREAM_FRESH.load(Ordering::Acquire)
+        && (transport::may_be_asleep()
+            || monotonic_ms().is_some_and(|now| {
+                now.wrapping_sub(LAST_PACKET_MS.load(Ordering::Acquire)) >= patience_ms()
+            }))
+}
+
+/// Whether the headphones got anything within this time, be it music or the silence that
+/// goes ahead of it.
+pub fn sent_within(ms: u32) -> bool {
+    monotonic_ms().is_some_and(|now| now.wrapping_sub(LAST_PACKET_MS.load(Ordering::Acquire)) < ms)
+}
+
+pub fn gaps() -> u32 {
+    GAPS.load(Ordering::Acquire)
+}
+
+/// The player keeps both numbers for as long as the headphones stay connected;
+/// otherwise nobody could read them before the next song starts.
+pub fn forget_trouble() {
+    GAPS.store(0, Ordering::Release);
+    PACING_LAG_MS.store(0, Ordering::Release);
+    forget_reserve();
+}
+
+/// Longest the pacer has been behind real time.
 pub fn diagnostic_pacing_lag_ms() -> u32 {
     PACING_LAG_MS.load(Ordering::Acquire)
-}
-
-pub fn diagnostic_timing() -> (u32, u32, u32, u32, u32, u32) {
-    (
-        TEST_ELAPSED_MS.load(Ordering::Acquire),
-        DECODE_CPU_MS.load(Ordering::Acquire),
-        STARTUP_MS.load(Ordering::Acquire),
-        QUEUE_LATENCY_MS.load(Ordering::Acquire),
-        PREPARE_CPU_MS.load(Ordering::Acquire),
-        AVDTP_WAIT_MS.load(Ordering::Acquire),
-    )
 }
 
 pub fn monotonic_ms() -> Option<u32> {
@@ -148,25 +276,11 @@ pub fn monotonic_ms() -> Option<u32> {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let result =
-        unsafe { canopus_fw_clock_gettime(1, core::ptr::addr_of_mut!(value).cast_const()) };
+    let result = unsafe { clock_gettime(1, core::ptr::addr_of_mut!(value).cast_const()) };
     if result != 0 || value.tv_sec < 0 || !(0..1_000_000_000).contains(&value.tv_nsec) {
         return None;
     }
     Some((value.tv_sec as u64 * 1_000 + value.tv_nsec as u64 / 1_000_000) as u32)
-}
-
-fn update_elapsed() {
-    let started = TEST_STARTED_MS.load(Ordering::Acquire);
-    if started != 0
-        && let Some(now) = monotonic_ms()
-    {
-        TEST_ELAPSED_MS.store(now.wrapping_sub(started), Ordering::Release);
-    }
-}
-
-pub fn long_test_owns_input() -> bool {
-    LONG_TEST_OWNS_INPUT.load(Ordering::Acquire)
 }
 
 fn pipeline() -> Option<&'static mut Pipeline> {
@@ -205,9 +319,11 @@ fn allocate_pipeline() -> Result<(&'static mut Pipeline, bool), i32> {
         core::ptr::addr_of_mut!((*allocation).encoder_ready).write(false);
         core::ptr::addr_of_mut!((*allocation).packetizer).write(MaybeUninit::uninit());
         core::ptr::addr_of_mut!((*allocation).packetizer_ready).write(false);
+        core::ptr::addr_of_mut!((*allocation).numbered).write(false);
         core::ptr::addr_of_mut!((*allocation).session_generation).write(0);
         core::ptr::addr_of_mut!((*allocation).marker).write(true);
-        core::ptr::addr_of_mut!((*allocation).clock).write(PacketClock::with_lead(MUSIC_LEAD_MS));
+        core::ptr::addr_of_mut!((*allocation).clock)
+            .write(PacketClock::with_lead(MUSIC_LEAD_MS).that_restarts());
         core::ptr::addr_of_mut!((*allocation).startup_packets_remaining).write(0);
         core::ptr::addr_of_mut!((*allocation).startup_complete).write(false);
     }
@@ -235,6 +351,7 @@ impl Pipeline {
         joint: bool,
         reported_delay_100us: u16,
         fresh: bool,
+        running: bool,
     ) -> Result<(), i32> {
         if !fresh {
             self.stream.reset();
@@ -249,16 +366,48 @@ impl Pipeline {
         let encoder = SbcEncoder::new(bitpool, joint)?;
         self.encoder.write(encoder);
         self.encoder_ready = true;
-        let packetizer = StreamPacketizer::new(mtu, bitpool, joint).map_err(|_| ERR_AUDIO_CODEC)?;
+        let mut packetizer =
+            StreamPacketizer::new(mtu, bitpool, joint).map_err(|_| ERR_AUDIO_CODEC)?;
         let startup_packets = packetizer.startup_packets(reported_delay_100us);
+        let store_ms = u32::from(startup_packets) * packet_ms(&packetizer);
+        if self.numbered {
+            // Headphones throw away packets that look older than the last one,
+            // so the numbers go on from song to song.
+            // SAFETY: numbered is only set after this field was written.
+            let last = unsafe { self.packetizer.assume_init_ref() };
+            packetizer.sequence = last.sequence;
+            packetizer.timestamp = last.timestamp;
+        }
         self.packetizer.write(packetizer);
         self.packetizer_ready = true;
+        self.numbered = true;
         self.session_generation = generation;
         self.marker = true;
-        self.clock.reset();
-        self.startup_packets_remaining = startup_packets;
-        self.startup_complete = false;
+        if !running {
+            self.clock.reset();
+            self.clock.set_store(store_ms);
+        }
+        self.startup_packets_remaining = if running { 0 } else { startup_packets };
+        self.startup_complete = running;
         Ok(())
+    }
+
+    /// The quality that is wanted now, from the next packet on. Nothing else changes: the song
+    /// stays open, and what the headphones hold comes first.
+    fn follow_quality(&mut self, mtu: u16, bitpool: u8, joint: bool) {
+        if !self.encoder_ready {
+            return;
+        }
+        if let Ok(last) = self.packetizer()
+            && last.bitpool != bitpool
+            && let Ok(mut packetizer) = StreamPacketizer::new(mtu, bitpool, joint)
+        {
+            packetizer.sequence = last.sequence;
+            packetizer.timestamp = last.timestamp;
+            *last = packetizer;
+            // SAFETY: encoder_ready tracks initialization of this field.
+            unsafe { self.encoder.assume_init_mut() }.set_bitpool(bitpool);
+        }
     }
 
     fn reset(&mut self, generation: u32, fresh: bool) {
@@ -296,51 +445,8 @@ impl Pipeline {
     }
 }
 
-fn queue(command: u8) -> Result<(), i32> {
-    let r = runtime();
-    let token = unsafe { bt_alloc(size_of::<WorkToken>() as u32) } as *mut WorkToken;
-    if token.is_null() {
-        return Err(ERR_MEDIA_ALLOC);
-    }
-    unsafe {
-        token.write(WorkToken {
-            runtime_generation: r.generation,
-            audio_generation: audio_device::input().generation(),
-            command: command as u32,
-            attempts: 0,
-        });
-    }
-    let owner = unsafe { bt_l2cap_owner() };
-    if owner.is_null() {
-        unsafe { bt_free(token.cast()) };
-        return Err(ERR_AUDIO_QUEUE);
-    }
-    // This action originates outside the Bluetooth owner. The firmware's
-    // external-event entry point inserts it under the FSM lock and signals the
-    // sleeping worker when necessary.
-    unsafe {
-        let _ = bt_queue_external(
-            owner,
-            audio_work,
-            bt_queue_free_addr(),
-            token.cast(),
-            command,
-        );
-    }
-    Ok(())
-}
-
-pub fn schedule_start() -> Result<(), i32> {
-    AUDIO_STAGE.store(AUDIO_STAGE_AVDTP_START, Ordering::Release);
-    if let Err(error) = queue(WORK_START) {
-        AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-        return Err(error);
-    }
-    Ok(())
-}
-
 pub fn media_flow_credit() {
-    let generation = audio_device::input().generation();
+    let generation = input::buffer().generation();
     if runtime().media_state.load(Ordering::Acquire) == MEDIA_STREAMING {
         WAKE_RUNTIME_GENERATION.store(runtime().generation, Ordering::Release);
         WAKE_AUDIO_GENERATION.store(generation, Ordering::Release);
@@ -354,7 +460,7 @@ pub fn schedule_wake() -> Result<(), i32> {
     // write after STOP/FLUSH can be hidden behind stale queued work: the stale
     // callback clears WAKE_QUEUED and exits, leaving the new ring data asleep.
     WAKE_RUNTIME_GENERATION.store(r.generation, Ordering::Release);
-    WAKE_AUDIO_GENERATION.store(audio_device::input().generation(), Ordering::Release);
+    WAKE_AUDIO_GENERATION.store(input::buffer().generation(), Ordering::Release);
     if WAKE_QUEUED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -372,129 +478,114 @@ pub fn schedule_wake() -> Result<(), i32> {
             audio_wake_work,
             audio_wake_cancel as *const () as *mut c_void,
             core::ptr::dangling_mut::<c_void>(),
-            WORK_WAKE,
+            WAKE_EVENT,
         );
     }
     Ok(())
 }
 
-pub fn schedule_pause() -> Result<(), i32> {
-    queue(WORK_PAUSE)
-}
-
-pub fn schedule_resume() -> Result<(), i32> {
-    queue(WORK_RESUME)
-}
-
-pub fn schedule_stop() -> Result<(), i32> {
-    queue(WORK_STOP)
-}
-
-pub fn schedule_drain() -> Result<(), i32> {
-    AUDIO_STAGE.store(AUDIO_STAGE_DRAINING, Ordering::Release);
-    if let Err(error) = queue(WORK_DRAIN) {
-        AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-        return Err(error);
+/// Plays the song that lies ready in the player's memory, in place of the one that
+/// plays now. Only from the Bluetooth owner.
+#[inline(never)] // The PC tests look out for it.
+pub fn play(core: &mut Core) -> i32 {
+    cancel_timer();
+    release_input();
+    if let Err(error) = own_input() {
+        return error;
     }
+    SONG_GOES_ON.store(true, Ordering::Release);
+    SONG_IS_LATE.store(false, Ordering::Release);
+    ANEW.store(0, Ordering::Release);
+    let result = prepare_song(core);
+    if result != 0 {
+        release_input();
+    }
+    result
+}
+
+/// Silence now. Only from the Bluetooth owner.
+pub fn halt(core: &mut Core) {
+    stop(core, false);
+}
+
+/// The same from another task. Only the Bluetooth owner may send, so it asks the
+/// headphones for the pause a moment later, if the stream still runs then.
+pub fn halt_later(core: &mut Core) {
+    stop(core, true);
+}
+
+/// Nothing more comes, but the headphones play what they have to its end. Only from the
+/// Bluetooth owner.
+pub fn run_out(core: &mut Core) {
+    end(core, true);
+}
+
+fn stop(core: &mut Core, later: bool) {
+    // They need not play the rest.
+    nothing_ahead();
+    end(core, later);
+}
+
+fn end(core: &mut Core, later: bool) {
+    cancel_timer();
+    if let Some(pipeline) = pipeline() {
+        pipeline.reset(input::buffer().generation(), false);
+    }
+    transport::complete_audio(core, later);
+    release_input();
+}
+
+/// How much of the song has left for the headphones, in milliseconds.
+pub fn sent_ms() -> u32 {
+    (u64::from(SAMPLES_SENT.load(Ordering::Acquire)) * 10 / 441) as u32
+}
+
+/// The same, and counts from 0 again.
+pub fn take_sent_ms() -> u32 {
+    let sent = sent_ms();
+    SAMPLES_SENT.store(0, Ordering::Release);
+    sent
+}
+
+fn own_input() -> Result<(), i32> {
+    input::buffer().open().map_err(|error| error.errno())?;
+    SONG_HAS_INPUT.store(true, Ordering::Release);
+    SAMPLES_SENT.store(0, Ordering::Release);
     Ok(())
 }
 
-pub fn schedule_flush() -> Result<(), i32> {
-    queue(WORK_FLUSH)
+/// The next bytes of the song: how many, 0 at its end, an error below 0, or
+/// `LATER` if they are not in memory yet.
+fn read_song(core: &mut Core, to: &mut [u8]) -> i32 {
+    super::playback::read_song(core, to)
 }
 
-pub fn schedule_close() -> Result<(), i32> {
-    queue(WORK_CLOSE)
+/// Whether the song may have more bytes.
+fn song_goes_on() -> bool {
+    SONG_GOES_ON.load(Ordering::Acquire)
 }
 
-pub fn start_long_test() -> Result<(), i32> {
-    start_long_test_mode(WORK_TEST_PREPARE, false)
-}
-
-pub fn start_long_test_decode_only() -> Result<(), i32> {
-    start_long_test_mode(WORK_TEST_DECODE_PREPARE, true)
-}
-
-fn start_long_test_mode(command: u8, decode_only: bool) -> Result<(), i32> {
-    if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-        return Err(-16);
-    }
-    let input = audio_device::input();
-    if let Err(error) = input.open() {
-        return Err(error.errno());
-    }
-    let format = FormatV1 {
-        struct_size: size_of::<FormatV1>() as u32,
-        format: FORMAT_MP3,
-        sample_rate_hint: 0,
-        channels_hint: 0,
-        flags: 0,
-        reserved: [0; 3],
-    };
-    if let Err(error) = input.set_format(&format) {
-        let _ = input.close();
-        return Err(error.errno());
-    }
-    LONG_TEST_DECODE_ONLY.store(decode_only, Ordering::Release);
-    TEST_STARTED_MS.store(monotonic_ms().unwrap_or(0), Ordering::Release);
-    TEST_ELAPSED_MS.store(0, Ordering::Release);
-    DECODE_CPU_MS.store(0, Ordering::Release);
-    STARTUP_MS.store(0, Ordering::Release);
-    QUEUE_LATENCY_MS.store(0, Ordering::Release);
-    PREPARE_CPU_MS.store(0, Ordering::Release);
-    AVDTP_STARTED_MS.store(0, Ordering::Release);
-    AVDTP_WAIT_MS.store(0, Ordering::Release);
-    LONG_TEST_OWNS_INPUT.store(true, Ordering::Release);
-    AUDIO_STAGE.store(AUDIO_STAGE_QUEUED, Ordering::Release);
-    if let Err(error) = queue(command) {
-        AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-        release_long_test_input();
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn release_long_test_input() {
-    update_elapsed();
-    let fd = LONG_TEST_FD.swap(-1, Ordering::AcqRel);
-    if fd >= 0 {
-        unsafe { nuttx_close(fd) };
-    }
-    if LONG_TEST_OWNS_INPUT.swap(false, Ordering::AcqRel) {
-        LONG_TEST_DECODE_ONLY.store(false, Ordering::Release);
-        let _ = audio_device::input().close();
+fn release_input() {
+    SONG_GOES_ON.store(false, Ordering::Release);
+    if SONG_HAS_INPUT.swap(false, Ordering::AcqRel) {
+        input::buffer().close();
     }
 }
 
-fn prepare_long_test(core: &mut Core, decode_only: bool) -> i32 {
-    let prepare_started = monotonic_ms();
-    let test_started = TEST_STARTED_MS.load(Ordering::Acquire);
-    if test_started != 0
-        && let Some(now) = prepare_started
-    {
-        QUEUE_LATENCY_MS.store(now.wrapping_sub(test_started), Ordering::Release);
-    }
-    AUDIO_STAGE.store(AUDIO_STAGE_PREBUFFER, Ordering::Release);
-    if !LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-        return 0;
-    }
-    let fd = unsafe { nuttx_open(LONG_TEST_AUDIO_PATH.as_ptr(), O_RDONLY) };
-    if fd < 0 {
-        return ERR_AUDIO_DECODE;
-    }
-    LONG_TEST_FD.store(fd, Ordering::Release);
+/// Fills the first buffer from the open song and starts the stream.
+fn prepare_song(core: &mut Core) -> i32 {
     let mut scratch = [0u8; INGEST_CHUNK];
-    let input = audio_device::input();
+    let input = input::buffer();
     let mut buffered = 0usize;
-    while buffered < LONG_TEST_PREBUFFER {
+    while buffered < PREBUFFER {
         let count = scratch
             .len()
             .min(input.ring.free())
-            .min(LONG_TEST_PREBUFFER - buffered);
+            .min(PREBUFFER - buffered);
         if count == 0 {
             break;
         }
-        let read = unsafe { nuttx_read(fd, scratch.as_mut_ptr().cast(), count as u32) };
+        let read = read_song(core, &mut scratch[..count]);
         if read <= 0 {
             return ERR_AUDIO_DECODE;
         }
@@ -510,66 +601,42 @@ fn prepare_long_test(core: &mut Core, decode_only: bool) -> i32 {
     if let Err(error) = input.start() {
         return error.errno();
     }
-    if let (Some(started), Some(now)) = (prepare_started, monotonic_ms()) {
-        PREPARE_CPU_MS.store(now.wrapping_sub(started), Ordering::Release);
-    }
-    if decode_only {
-        let generation = input.generation();
-        let (pipeline, fresh) = match allocate_pipeline() {
-            Ok(pipeline) => pipeline,
-            Err(error) => return error,
-        };
-        pipeline.reset(generation, fresh);
-        update_elapsed();
-        STARTUP_MS.store(TEST_ELAPSED_MS.load(Ordering::Acquire), Ordering::Release);
-        AUDIO_STAGE.store(AUDIO_STAGE_DECODE_ONLY, Ordering::Release);
-        schedule_timer(1, generation)
-    } else {
-        let generation = input.generation();
-        AUDIO_STAGE.store(AUDIO_STAGE_AVDTP_START, Ordering::Release);
-        AVDTP_STARTED_MS.store(monotonic_ms().unwrap_or(0), Ordering::Release);
-        match transport::start_audio(core, generation) {
-            Ok(()) => 0,
-            Err(error) => error,
-        }
+    let generation = input.generation();
+    match transport::start_audio(core, generation) {
+        Ok(()) => 0,
+        Err(error) => error,
     }
 }
 
-fn refill_long_test(
-    input: &canopus_bluetooth_audio_core::audio_input::AudioInput<{ audio_device::INPUT_CAPACITY }>,
-    scratch: &mut [u8],
-    decoder_pending: usize,
-) -> i32 {
-    if !LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
+fn refill(core: &mut Core, input: &Buffer, scratch: &mut [u8], decoder_pending: usize) -> i32 {
+    if !SONG_HAS_INPUT.load(Ordering::Acquire) {
         return 0;
     }
-    let fd = LONG_TEST_FD.load(Ordering::Acquire);
-    if fd < 0 {
+    if !song_goes_on() {
         return 0;
     }
     let buffered = input.ring.used().saturating_add(decoder_pending);
-    if buffered >= LONG_TEST_REFILL_LOW_WATER {
+    if buffered >= REFILL_LOW_WATER {
         return 0;
     }
     let mut total = buffered;
-    while total < LONG_TEST_REFILL_TARGET {
+    while total < REFILL_TARGET {
         let count = scratch
             .len()
             .min(input.ring.free())
-            .min(LONG_TEST_REFILL_TARGET - total);
+            .min(REFILL_TARGET - total);
         if count == 0 {
             return 0;
         }
-        let read = unsafe { nuttx_read(fd, scratch.as_mut_ptr().cast(), count as u32) };
+        let read = read_song(core, &mut scratch[..count]);
+        if read == super::playback::LATER {
+            return 0;
+        }
         if read < 0 {
             return read;
         }
         if read == 0 {
-            AUDIO_STAGE.store(AUDIO_STAGE_DRAINING, Ordering::Release);
-            let closed = LONG_TEST_FD.swap(-1, Ordering::AcqRel);
-            if closed >= 0 {
-                unsafe { nuttx_close(closed) };
-            }
+            SONG_GOES_ON.store(false, Ordering::Release);
             return match input.drain() {
                 Ok(()) => 0,
                 Err(error) => error.errno(),
@@ -584,6 +651,11 @@ fn refill_long_test(
     0
 }
 
+/// For a wake whose timer was dropped.
+pub fn forget_wake() {
+    WAKE_QUEUED.store(false, Ordering::Release);
+}
+
 extern "C" fn audio_wake_cancel(_owner_valid: i32, _event: i32, _argument: *mut c_void) -> i32 {
     WAKE_QUEUED.store(false, Ordering::Release);
     0
@@ -593,19 +665,19 @@ extern "C" fn audio_wake_work(_owner_valid: i32, event: i32, _argument: *mut c_v
     WAKE_QUEUED.store(false, Ordering::Release);
     let r = runtime();
     let generation = WAKE_AUDIO_GENERATION.load(Ordering::Acquire);
-    if event != WORK_WAKE as i32
+    if event != i32::from(WAKE_EVENT)
         || WAKE_RUNTIME_GENERATION.load(Ordering::Acquire) != r.generation
-        || generation != audio_device::input().generation()
+        || generation != input::buffer().generation()
     {
         return 0;
     }
-    let result = match super::runtime::try_with_core(|core| dispatch(core, WORK_WAKE, generation)) {
+    let result = match super::runtime::try_with_core(|core| go_on(core, generation)) {
         Some(result) => result,
         None => {
             if transport::queue_audio_retry(
                 audio_wake_work,
-                WORK_WAKE,
-                core::ptr::dangling_mut::<c_void>(),
+                WAKE_EVENT,
+                core::ptr::null_mut(), // Switching Bluetooth off frees it.
             ) {
                 WAKE_QUEUED.store(true, Ordering::Release);
                 return 0;
@@ -614,140 +686,47 @@ extern "C" fn audio_wake_work(_owner_valid: i32, event: i32, _argument: *mut c_v
         }
     };
     if result != 0 {
-        AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-        audio_device::input().fail(generation, result);
+        input::buffer().fail(generation);
         r.last_error.store(result, Ordering::Release);
         transport::audio_failed(generation);
-        if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-            release_long_test_input();
+        if SONG_HAS_INPUT.load(Ordering::Acquire) {
+            release_input();
         }
     }
     0
 }
 
-extern "C" fn audio_work(_owner_valid: i32, event: i32, argument: *mut c_void) -> i32 {
-    if argument.is_null() {
-        return 0;
-    }
-    let token = argument.cast::<WorkToken>();
-    let r = runtime();
-    let input = audio_device::input();
-    if unsafe { (*token).runtime_generation } != r.generation
-        || unsafe { (*token).audio_generation } != input.generation()
-        || unsafe { (*token).command } != event as u32
-    {
-        unsafe { bt_free(argument) };
-        return 0;
-    }
-    let generation = unsafe { (*token).audio_generation };
-    let command = unsafe { (*token).command as u8 };
-    let result = match super::runtime::try_with_core(|core| dispatch(core, command, generation)) {
-        Some(result) => result,
-        None if unsafe { (*token).attempts } == 0 => {
-            unsafe { (*token).attempts = 1 };
-            if transport::queue_audio_retry(audio_work, command, argument) {
-                return 0;
+/// Goes on with a stream that waits for the radio or for the song's file.
+fn go_on(core: &mut Core, generation: u32) -> i32 {
+    match runtime().media_state.load(Ordering::Acquire) {
+        MEDIA_STREAMING => {
+            if FLOW_WAIT_TIMER.load(Ordering::Acquire) {
+                cancel_timer();
             }
-            ERRNO_EBUSY
+            pump_stream(core, generation)
         }
-        None => ERRNO_EBUSY,
-    };
-    unsafe { bt_free(argument) };
-    if result != 0 {
-        AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-        input.fail(generation, result);
-        r.last_error.store(result, Ordering::Release);
-        transport::audio_failed(generation);
-        if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-            release_long_test_input();
-        }
-    }
-    0
-}
-
-fn dispatch(core: &mut Core, command: u8, generation: u32) -> i32 {
-    match command {
-        WORK_START => match transport::start_audio(core, generation) {
+        MEDIA_COMPLETE => match transport::start_audio(core, generation) {
             Ok(()) => 0,
             Err(error) => error,
         },
-        WORK_WAKE => {
-            if audio_device::input().state() == STATE_PAUSED {
-                return 0;
-            }
-            if runtime().media_state.load(Ordering::Acquire) == MEDIA_STREAMING {
-                if FLOW_WAIT_TIMER.load(Ordering::Acquire) {
-                    cancel_timer();
-                }
-                pump_active(core, generation)
-            } else if runtime().media_state.load(Ordering::Acquire) == MEDIA_COMPLETE {
-                match transport::start_audio(core, generation) {
-                    Ok(()) => 0,
-                    Err(error) => error,
-                }
-            } else {
-                0
-            }
-        }
-        WORK_PAUSE => {
-            cancel_timer();
-            // Resuming starts real time anew; the pause is no debt to catch up on.
-            if let Some(pipeline) = pipeline() {
-                pipeline.clock.reset();
-            }
-            0
-        }
-        WORK_RESUME => {
-            if runtime().media_state.load(Ordering::Acquire) == MEDIA_STREAMING {
-                pump_active(core, generation)
-            } else {
-                match transport::start_audio(core, generation) {
-                    Ok(()) => 0,
-                    Err(error) => error,
-                }
-            }
-        }
-        WORK_STOP | WORK_FLUSH | WORK_CLOSE => {
-            AUDIO_STAGE.store(AUDIO_STAGE_IDLE, Ordering::Release);
-            cancel_timer();
-            if let Some(pipeline) = pipeline() {
-                pipeline.reset(generation, false);
-            }
-            transport::complete_audio(core);
-            if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-                release_long_test_input();
-            }
-            0
-        }
-        WORK_DRAIN => pump_active(core, generation),
-        WORK_TEST_PREPARE => prepare_long_test(core, false),
-        WORK_TEST_DECODE_PREPARE => prepare_long_test(core, true),
-        _ => ERR_AUDIO_QUEUE,
+        _ => 0,
     }
 }
 
-/// Initializes a new external playback generation after the AVDTP stream has
+/// Begins a new song after the AVDTP stream has
 /// entered Streaming. Called by the transport while holding the Core lock.
 pub fn begin(core: &mut Core, generation: u32) -> i32 {
     cancel_timer();
-    let input = audio_device::input();
+    let input = input::buffer();
     if input.generation() != generation {
         return 0;
-    }
-    update_elapsed();
-    STARTUP_MS.store(TEST_ELAPSED_MS.load(Ordering::Acquire), Ordering::Release);
-    let avdtp_started = AVDTP_STARTED_MS.load(Ordering::Acquire);
-    if avdtp_started != 0
-        && let Some(now) = monotonic_ms()
-    {
-        AVDTP_WAIT_MS.store(now.wrapping_sub(avdtp_started), Ordering::Release);
     }
     if let Some(pipeline) = pipeline()
         && pipeline.ready_for(generation)
     {
         pipeline.marker = true;
         pipeline.clock.reset();
-        PACING_LAG_MS.store(0, Ordering::Release);
+        let _ = stream_is_running(); // It was just started.
         pipeline.startup_packets_remaining = pipeline
             .packetizer()
             .map(|packetizer| packetizer.startup_packets(core.source.reported_delay_100us))
@@ -756,8 +735,7 @@ pub fn begin(core: &mut Core, generation: u32) -> i32 {
         runtime()
             .media_state
             .store(MEDIA_STREAMING, Ordering::Release);
-        AUDIO_STAGE.store(AUDIO_STAGE_DECODE, Ordering::Release);
-        return pump_active(core, generation);
+        return pump_stream(core, generation);
     }
     let sbc = &core.source.selected_sbc;
     // Live audio encodes both negotiated channel modes: stereo (0x22) and the
@@ -773,107 +751,30 @@ pub fn begin(core: &mut Core, generation: u32) -> i32 {
         Ok(pipeline) => pipeline,
         Err(error) => return error,
     };
+    let running = stream_is_running();
     if let Err(error) = pipeline.begin(
         generation,
         mtu,
-        sbc.maximum_bitpool,
+        super::rate::playback_bitpool(sbc.minimum_bitpool, sbc.maximum_bitpool),
         sbc.joint(),
         core.source.reported_delay_100us,
         fresh,
+        running,
     ) {
         return error;
     }
-    PACING_LAG_MS.store(0, Ordering::Release);
+    // Packets of the song before may still wait for the radio, and they count.
+    let waiting = runtime().media_tx_outstanding.load(Ordering::Acquire);
     transport::reset_audio_media_flow();
+    if running {
+        runtime()
+            .media_tx_outstanding
+            .store(waiting, Ordering::Release);
+    }
     runtime()
         .media_state
         .store(MEDIA_STREAMING, Ordering::Release);
-    AUDIO_STAGE.store(AUDIO_STAGE_DECODE, Ordering::Release);
-    pump_active(core, generation)
-}
-
-fn pump_decode_only(generation: u32) -> i32 {
-    let input = audio_device::input();
-    if input.generation() != generation {
-        return 0;
-    }
-    if runtime().audio_timer_handle.load(Ordering::Acquire) != 0 {
-        return 0;
-    }
-    let mut state = input.state();
-    if state != STATE_BUFFERING && state != STATE_PLAYING && state != STATE_DRAINING {
-        return 0;
-    }
-    let pipeline = match pipeline() {
-        Some(pipeline) if pipeline.session_generation == generation => pipeline,
-        _ => return ERR_MEDIA_STATE,
-    };
-    let refill = refill_long_test(input, &mut pipeline.ingest, pipeline.stream.pending());
-    if refill != 0 {
-        return refill;
-    }
-    state = input.state();
-    while pipeline.stream.free() != 0 && input.ring.used() != 0 {
-        let count = pipeline
-            .ingest
-            .len()
-            .min(pipeline.stream.free())
-            .min(input.ring.used());
-        let consumed = input.consume(&mut pipeline.ingest[..count]);
-        if consumed == 0 {
-            break;
-        }
-        if pipeline.stream.push(&pipeline.ingest[..consumed]) != consumed {
-            return ERR_AUDIO_DECODE;
-        }
-    }
-
-    let end_of_input = state == STATE_DRAINING && input.ring.used() == 0;
-    let decode_started = monotonic_ms();
-    let progress = pipeline
-        .stream
-        .decode_next(100, &mut pipeline.pcm, end_of_input);
-    if let (Some(started), Some(finished)) = (decode_started, monotonic_ms()) {
-        DECODE_CPU_MS.fetch_add(finished.wrapping_sub(started), Ordering::Relaxed);
-    }
-    update_elapsed();
-    match progress {
-        Ok(StreamProgress::Frame {
-            frames,
-            sample_rate,
-            channels,
-            source_frames,
-            ..
-        }) => {
-            if frames > PCM_FRAME_CAPACITY
-                || !input.decoded_format_matches(sample_rate, channels as u32)
-            {
-                return ERR_AUDIO_DECODE;
-            }
-            input.add_pcm_frames(generation, source_frames as u32);
-            input.mark_playing(generation, sample_rate, channels as u32, 0);
-            AUDIO_STAGE.store(AUDIO_STAGE_DECODE_ONLY, Ordering::Release);
-            schedule_timer(DECODE_ONLY_STEP_DELAY_MS, generation)
-        }
-        Ok(StreamProgress::Skipped { .. }) => schedule_timer(1, generation),
-        Ok(StreamProgress::NeedInput) if end_of_input => {
-            pipeline.stream.discard_incomplete();
-            input.mark_drained(generation, true);
-            AUDIO_STAGE.store(AUDIO_STAGE_COMPLETE, Ordering::Release);
-            release_long_test_input();
-            0
-        }
-        Ok(StreamProgress::NeedInput) => schedule_timer(1, generation),
-        Err(_) => ERR_AUDIO_DECODE,
-    }
-}
-
-fn pump_active(core: &mut Core, generation: u32) -> i32 {
-    if LONG_TEST_DECODE_ONLY.load(Ordering::Acquire) {
-        pump_decode_only(generation)
-    } else {
-        pump_stream(core, generation)
-    }
+    pump_stream(core, generation)
 }
 
 fn pump_startup_silence(core: &mut Core, pipeline: &mut Pipeline) -> Result<bool, i32> {
@@ -929,11 +830,11 @@ fn pump_startup_silence(core: &mut Core, pipeline: &mut Pipeline) -> Result<bool
     if send != 0 {
         return Err(send);
     }
+    LAST_PACKET_MS.store(monotonic_ms().unwrap_or(0), Ordering::Release);
     pipeline.startup_packets_remaining -= 1;
     runtime()
         .media_startup_silence_queued
         .fetch_add(1, Ordering::Relaxed);
-    AUDIO_STAGE.store(AUDIO_STAGE_RTP, Ordering::Release);
     if transport::media_flow_available() && pipeline.startup_packets_remaining != 0 {
         let scheduled = schedule_timer(1, pipeline.session_generation);
         if scheduled != 0 {
@@ -943,8 +844,34 @@ fn pump_startup_silence(core: &mut Core, pipeline: &mut Pipeline) -> Result<bool
     Ok(false)
 }
 
+/// How long one packet of this stream sounds.
+fn packet_ms(packetizer: &StreamPacketizer) -> u32 {
+    u32::from(packetizer.frames_per_packet) * FRAME_SAMPLES * 1000 / SAMPLE_RATE
+}
+
+/// First the packets that are due, then there is time to read on.
 fn pump_stream(core: &mut Core, generation: u32) -> i32 {
-    let input = audio_device::input();
+    let result = send_packets(core, generation);
+    if result != 0
+        || input::buffer().generation() != generation
+        || !SONG_HAS_INPUT.load(Ordering::Acquire)
+    {
+        return result;
+    }
+    let waits = super::playback::read_ahead(core);
+    if !SONG_IS_LATE.load(Ordering::Acquire) {
+        return 0;
+    }
+    SONG_IS_LATE.store(waits, Ordering::Release);
+    if runtime().audio_timer_handle.load(Ordering::Acquire) != 0 {
+        return 0;
+    }
+    let delay_ms = if waits { super::playback::BUSY_MS } else { 1 };
+    schedule_timer(delay_ms, generation)
+}
+
+fn send_packets(core: &mut Core, generation: u32) -> i32 {
+    let input = input::buffer();
     if input.generation() != generation {
         return 0;
     }
@@ -952,9 +879,6 @@ fn pump_stream(core: &mut Core, generation: u32) -> i32 {
         return 0;
     }
     let state = input.state();
-    if state == STATE_PAUSED {
-        return 0;
-    }
     if state != STATE_BUFFERING && state != STATE_PLAYING && state != STATE_DRAINING {
         return 0;
     }
@@ -962,26 +886,71 @@ fn pump_stream(core: &mut Core, generation: u32) -> i32 {
         Some(pipeline) if pipeline.session_generation == generation => pipeline,
         _ => return 0,
     };
+    // Before the first music there is no clock that could tell. A hole between the
+    // start or the last song and this one silences the headphones just the same.
+    if !pipeline.clock.running()
+        && went_quiet()
+        && !SONG_IS_LATE.load(Ordering::Acquire)
+        && transport::media_flow_available()
+    {
+        if transport::radio_is_stuck() {
+            return schedule_timer(LOOK_MS, generation);
+        }
+        if ANEW.fetch_add(1, Ordering::AcqRel) < ANEW_MAX {
+            return super::playback::mend(core);
+        }
+        // No more can be done than to go on as if they were listening.
+        transport::air_anew();
+    }
     match pump_startup_silence(core, pipeline) {
         Ok(true) => {}
         Ok(false) => return 0,
         Err(error) => return error,
     }
     for _ in 0..MAX_PACKETS_PER_PUMP {
-        if input.state() == STATE_PAUSED {
-            return 0;
-        }
         if !transport::media_flow_available() {
             // The flow-credit callback wakes the pump again.
             return wait_for_flow_credit(generation);
         }
         let now = monotonic_ms();
+        pipeline.clock.fill_to(super::rate::reserve_ms());
         if let Some(now) = now {
             let pace = pipeline.clock.poll(now);
+            let pace = if pipeline.clock.running()
+                && let Ok(packetizer) = pipeline.packetizer()
+            {
+                let packet_ms = packet_ms(packetizer);
+                let waiting_ms = transport::packets_here() * packet_ms;
+                transport::watch_air();
+                note_reserve(pipeline.clock.ahead_ms(now), packet_ms);
+                if pipeline.clock.forgive(now, waiting_ms) {
+                    note_balance(pipeline);
+                    pipeline.clock.poll(now)
+                } else {
+                    pace
+                }
+            } else {
+                pace
+            };
             PACING_LAG_MS.fetch_max(pipeline.clock.take_worst_lag_ms(), Ordering::AcqRel);
+            GAPS.fetch_add(pipeline.clock.take_gaps(), Ordering::AcqRel);
             if let Pace::Wait(delay) = pace {
                 return schedule_timer(delay, generation);
             }
+            if (pipeline.clock.broken() || pipeline.clock.running() && transport::may_be_asleep())
+                && !SONG_IS_LATE.load(Ordering::Acquire)
+            {
+                if transport::radio_is_stuck() {
+                    return schedule_timer(LOOK_MS, generation);
+                }
+                return super::playback::mend(core);
+            }
+        }
+        {
+            let sbc = &core.source.selected_sbc;
+            let bitpool = super::rate::playback_bitpool(sbc.minimum_bitpool, sbc.maximum_bitpool);
+            let mtu = runtime().media_mtu.load(Ordering::Acquire) as u16;
+            pipeline.follow_quality(mtu, bitpool, sbc.joint());
         }
         let packet_frames = match stream_packet(core, pipeline, input, generation) {
             Ok(frames) => frames,
@@ -996,29 +965,59 @@ fn pump_stream(core: &mut Core, generation: u32) -> i32 {
                 Err(error) => error,
             };
         };
+        // A run begins when its first packet leaves. If that one took long to make, the
+        // song started late, but nothing was missing in it.
+        let left = if pipeline.clock.running() {
+            now
+        } else {
+            monotonic_ms().unwrap_or(now)
+        };
         pipeline
             .clock
-            .sent(now, u32::from(packet_frames) * FRAME_SAMPLES);
+            .sent(left, u32::from(packet_frames) * FRAME_SAMPLES);
+        note_balance(pipeline);
     }
     // Still behind after a full burst: let the owner thread run other work, then continue.
     schedule_timer(1, generation)
+}
+
+/// While the radio chip takes nothing, somebody still looks what it does.
+const LOOK_MS: u32 = 25;
+
+/// How far ahead the last packet was.
+fn note_balance(pipeline: &Pipeline) {
+    let last = LAST_PACKET_MS.load(Ordering::Acquire);
+    AHEAD_MS.store(pipeline.clock.balance_ms(last), Ordering::Release);
 }
 
 /// How long every media credit may stay out before the pump writes them off. Flow events come
 /// back within a few packet intervals on a healthy link; this only catches ones that never do.
 const FLOW_STALL_MS: u32 = 500;
 
+/// But no radio needs that long, whatever the chip says.
+const FLOW_LOST_MS: u32 = 3_000;
+
 /// Waits for credits to come back. Normally the flow event pumps again; if it has not come for
 /// [`FLOW_STALL_MS`], write the credits off and carry on rather than stay silent for good.
 fn wait_for_flow_credit(generation: u32) -> i32 {
+    transport::watch_air();
     let Some(stalled) = transport::media_flow_idle_ms() else {
         return 0;
     };
-    if stalled < FLOW_STALL_MS {
+    // Receipts are not lost as long as the chip holds packets. More of them would only pile up,
+    // and arrive all at once at headphones that cannot take so many.
+    let limit_ms = if transport::chip_is_empty() {
+        FLOW_STALL_MS
+    } else {
+        FLOW_LOST_MS
+    };
+    if stalled < limit_ms {
         if runtime().audio_timer_handle.load(Ordering::Acquire) != 0 {
             return 0;
         }
-        let scheduled = schedule_timer(FLOW_STALL_MS - stalled, generation);
+        let wait_ms = limit_ms - stalled;
+        let wait_ms = wait_ms.min(LOOK_MS);
+        let scheduled = schedule_timer(wait_ms, generation);
         if scheduled == 0 {
             FLOW_WAIT_TIMER.store(true, Ordering::Release);
         }
@@ -1037,11 +1036,11 @@ fn wait_for_flow_credit(generation: u32) -> i32 {
 fn stream_packet(
     core: &mut Core,
     pipeline: &mut Pipeline,
-    input: &canopus_bluetooth_audio_core::audio_input::AudioInput<{ audio_device::INPUT_CAPACITY }>,
+    input: &Buffer,
     generation: u32,
 ) -> Result<u8, i32> {
     let decoder_pending = pipeline.stream.pending();
-    let refill = refill_long_test(input, &mut pipeline.ingest, decoder_pending);
+    let refill = refill(core, input, &mut pipeline.ingest, decoder_pending);
     if refill != 0 {
         return Err(refill);
     }
@@ -1077,36 +1076,17 @@ fn stream_packet(
         pipeline.pcm_offset = 0;
         pipeline.pcm_frames = carry;
         let end_of_input = state == STATE_DRAINING && input.ring.used() == 0;
-        let decode_started = monotonic_ms();
         let progress =
             pipeline
                 .stream
                 .decode_next(100, &mut pipeline.pcm[carry * 2..], end_of_input);
-        if let (Some(started), Some(finished)) = (decode_started, monotonic_ms()) {
-            DECODE_CPU_MS.fetch_add(finished.wrapping_sub(started), Ordering::Relaxed);
-        }
-        update_elapsed();
         match progress {
-            Ok(StreamProgress::Frame {
-                frames,
-                sample_rate,
-                channels,
-                source_frames,
-                ..
-            }) => {
-                if !input.decoded_format_matches(sample_rate, channels as u32)
-                    || carry + frames > PCM_FRAME_CAPACITY
-                {
+            Ok(StreamProgress::Frame { frames, .. }) => {
+                if carry + frames > PCM_FRAME_CAPACITY {
                     return Err(ERR_AUDIO_DECODE);
                 }
                 pipeline.pcm_frames = carry + frames;
-                AUDIO_STAGE.store(AUDIO_STAGE_PCM_READY, Ordering::Release);
-                input.add_pcm_frames(generation, source_frames as u32);
-                let bitpool = match pipeline.packetizer() {
-                    Ok(packetizer) => packetizer.bitpool as u32,
-                    Err(error) => return Err(error),
-                };
-                input.mark_playing(generation, sample_rate, channels as u32, bitpool);
+                input.mark_playing(generation);
             }
             Ok(StreamProgress::Skipped { .. }) => return Err(schedule_timer(1, generation)),
             Ok(StreamProgress::NeedInput) if end_of_input && carry != 0 => {
@@ -1119,18 +1099,20 @@ fn stream_packet(
             }
             Ok(StreamProgress::NeedInput) if end_of_input => {
                 pipeline.stream.discard_incomplete();
-                input.mark_drained(generation, true);
-                AUDIO_STAGE.store(AUDIO_STAGE_COMPLETE, Ordering::Release);
-                transport::complete_audio(core);
-                if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-                    release_long_test_input();
+                input.mark_drained(generation);
+                transport::complete_audio(core, true);
+                if SONG_HAS_INPUT.load(Ordering::Acquire) {
+                    release_input();
+                    super::playback::read_through(core);
                 }
                 return Err(0);
             }
             Ok(StreamProgress::NeedInput) => {
                 if state == STATE_PLAYING {
                     input.mark_underrun(generation);
+                    // The player's clock counts the ones that can be heard.
                 }
+                SONG_IS_LATE.store(true, Ordering::Release);
                 return Err(0);
             }
             Err(_) => return Err(ERR_AUDIO_DECODE),
@@ -1167,7 +1149,6 @@ fn stream_packet(
     };
     pipeline.marker = false;
 
-    AUDIO_STAGE.store(AUDIO_STAGE_SBC, Ordering::Release);
     for frame_index in 0..packet_frames as usize {
         let pcm_begin = (pipeline.pcm_offset + frame_index * FRAME_SAMPLES as usize) * 2;
         let pcm_end = pcm_begin + FRAME_SAMPLES as usize * 2;
@@ -1197,10 +1178,11 @@ fn stream_packet(
     if send != 0 {
         return Err(send);
     }
-    AUDIO_STAGE.store(AUDIO_STAGE_RTP, Ordering::Release);
     pipeline.pcm_offset += packet_frames as usize * FRAME_SAMPLES as usize;
-    input.add_rtp_packets(generation, 1);
-    update_elapsed();
+    LAST_PACKET_MS.store(monotonic_ms().unwrap_or(0), Ordering::Release);
+    SAMPLES_SENT.fetch_add(u32::from(packet_frames) * FRAME_SAMPLES, Ordering::AcqRel);
+    ANEW.store(0, Ordering::Release);
+    super::playback::heartbeat(core);
     Ok(packet_frames)
 }
 
@@ -1265,19 +1247,10 @@ fn schedule_timer(delay_ms: u32, audio_generation: u32) -> i32 {
 }
 
 extern "C" fn audio_timer_retry(_owner_valid: i32, event: i32, argument: *mut c_void) -> i32 {
-    audio_timer_callback_impl(1, event, argument, true)
+    audio_timer_callback(1, event, argument)
 }
 
 extern "C" fn audio_timer_callback(owner_valid: i32, event: i32, argument: *mut c_void) -> i32 {
-    audio_timer_callback_impl(owner_valid, event, argument, false)
-}
-
-fn audio_timer_callback_impl(
-    owner_valid: i32,
-    event: i32,
-    argument: *mut c_void,
-    blocking: bool,
-) -> i32 {
     if argument.is_null() {
         return 0;
     }
@@ -1288,7 +1261,7 @@ fn audio_timer_callback_impl(
         unsafe { bt_free(argument) };
         return 0;
     }
-    if token.audio_generation != audio_device::input().generation() {
+    if token.audio_generation != input::buffer().generation() {
         let handle = token.handle.load(Ordering::Acquire);
         let _ =
             r.audio_timer_handle
@@ -1308,7 +1281,7 @@ fn audio_timer_callback_impl(
         if owner_valid == 0 || event != AUDIO_TIMER_EVENT as i32 {
             ERR_AUDIO_QUEUE
         } else {
-            pump_active(core, token.audio_generation)
+            pump_stream(core, token.audio_generation)
         }
     };
     // Never block in the Bluetooth-owner retry path: doing so can starve the
@@ -1318,48 +1291,41 @@ fn audio_timer_callback_impl(
         let generation = token.audio_generation;
         unsafe { bt_free(argument) };
         if result != 0 {
-            AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-            audio_device::input().fail(generation, result);
+            input::buffer().fail(generation);
             r.last_error.store(result, Ordering::Release);
             transport::audio_failed(generation);
-            if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-                release_long_test_input();
+            if SONG_HAS_INPUT.load(Ordering::Acquire) {
+                release_input();
             }
         }
         return 0;
     }
-    if !blocking
-        && owner_valid != 0
+    // However long the page holds the core: giving up here would end the song.
+    if owner_valid != 0
         && transport::queue_audio_retry(audio_timer_retry, AUDIO_TIMER_EVENT, argument)
     {
         return 0;
     }
     let generation = token.audio_generation;
     unsafe { bt_free(argument) };
-    AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
-    audio_device::input().fail(generation, ERR_AUDIO_QUEUE);
+    input::buffer().fail(generation);
     r.last_error.store(ERR_AUDIO_QUEUE, Ordering::Release);
     transport::audio_failed(generation);
-    if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-        release_long_test_input();
+    if SONG_HAS_INPUT.load(Ordering::Acquire) {
+        release_input();
     }
     0
 }
 
-pub fn transport_lost(error: i32) {
-    AUDIO_STAGE.store(AUDIO_STAGE_FAILED, Ordering::Release);
+pub fn transport_lost() {
     cancel_timer();
-    let input = audio_device::input();
+    let input = input::buffer();
     let state = input.state();
-    if state == STATE_BUFFERING
-        || state == STATE_PLAYING
-        || state == STATE_PAUSED
-        || state == STATE_DRAINING
-    {
-        input.fail(input.generation(), error);
+    if state == STATE_BUFFERING || state == STATE_PLAYING || state == STATE_DRAINING {
+        input.fail(input.generation());
     }
-    if LONG_TEST_OWNS_INPUT.load(Ordering::Acquire) {
-        release_long_test_input();
+    if SONG_HAS_INPUT.load(Ordering::Acquire) {
+        release_input();
     }
 }
 

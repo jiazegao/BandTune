@@ -1,6 +1,115 @@
 use canopus_bluetooth_audio_core::avrcp::{
-    Controller, DEFAULT_VOLUME, Event, State, absolute_to_percent, percent_to_absolute,
+    Controller, DEFAULT_VOLUME, Event, PlaybackStatus, State, absolute_to_percent,
+    percent_to_absolute,
 };
+
+/// A request from the headphones: transaction label, type, PDU and parameters.
+fn request(label: u8, ctype: u8, pdu: u8, parameters: &[u8]) -> Vec<u8> {
+    let mut packet = vec![
+        label << 4,
+        0x11,
+        0x0e,
+        ctype,
+        0x48,
+        0,
+        0,
+        0x19,
+        0x58,
+        pdu,
+        0,
+        0,
+    ];
+    packet.push(parameters.len() as u8);
+    packet.extend_from_slice(parameters);
+    packet
+}
+
+/// The answer to it: type and parameters. Label, PDU and frame are checked here.
+fn answer(controller: &mut Controller, request: &[u8]) -> (u8, Vec<u8>) {
+    let mut out = [0u8; 32];
+    let Event::PeerCommand(len) = controller.receive(request, &mut out).unwrap() else {
+        panic!("not answered: {request:02x?}");
+    };
+    told(request[0] >> 4, request[9], &out[..len])
+}
+
+fn told(label: u8, pdu: u8, packet: &[u8]) -> (u8, Vec<u8>) {
+    assert_eq!(packet[..3], [label << 4 | 2, 0x11, 0x0e]);
+    assert_eq!(packet[4..11], [0x48, 0, 0, 0x19, 0x58, pdu, 0]);
+    assert_eq!(packet[11..13], [0, (packet.len() - 13) as u8]);
+    (packet[3], packet[13..].to_vec())
+}
+
+#[test]
+fn tells_whether_music_plays_once_per_registration() {
+    let mut controller = Controller::new();
+    let mut out = [0u8; 32];
+    controller.connected_for_volume_sync(30).unwrap();
+    controller.offer_playback(PlaybackStatus::Paused);
+    assert!(!controller.playback_watched());
+    let events = answer(&mut controller, &request(1, 1, 0x10, &[3]));
+    assert_eq!(events, (0x0c, vec![3, 2, 0x01, 0x0d]));
+    // Nobody asked yet: remembered, not sent.
+    assert_eq!(
+        controller.playback_changed(PlaybackStatus::Playing, &mut out),
+        Ok(0)
+    );
+    let interim = answer(&mut controller, &request(5, 3, 0x31, &[1, 0, 0, 0, 0]));
+    assert_eq!(interim, (0x0f, vec![1, 1]));
+    assert!(controller.playback_watched());
+    assert_eq!(
+        controller.playback_changed(PlaybackStatus::Playing, &mut out),
+        Ok(0)
+    );
+    let len = controller
+        .playback_changed(PlaybackStatus::Paused, &mut out)
+        .unwrap();
+    assert_eq!(told(5, 0x31, &out[..len]), (0x0d, vec![1, 2]));
+    // Every registration is good for one change.
+    assert_eq!(
+        controller.playback_changed(PlaybackStatus::Playing, &mut out),
+        Ok(0)
+    );
+    let interim = answer(&mut controller, &request(6, 3, 0x31, &[1, 0, 0, 0, 0]));
+    assert_eq!(interim, (0x0f, vec![1, 1]));
+    let status = answer(&mut controller, &request(7, 1, 0x30, &[]));
+    assert_eq!(status.0, 0x0c);
+    assert_eq!(status.1, [&[0xff; 8][..], &[1]].concat());
+    // The volume registration keeps its own label beside it.
+    let volume = answer(&mut controller, &request(8, 3, 0x31, &[0x0d, 0, 0, 0, 0]));
+    assert_eq!(volume, (0x0f, vec![0x0d, 30]));
+    let len = controller
+        .playback_changed(PlaybackStatus::Stopped, &mut out)
+        .unwrap();
+    assert_eq!(told(6, 0x31, &out[..len]), (0x0d, vec![1, 0]));
+    controller.disconnected();
+    assert!(!controller.playback_watched());
+    assert!(
+        controller
+            .playback_changed(PlaybackStatus::Playing, &mut out)
+            .is_err()
+    );
+}
+
+#[test]
+fn refuses_questions_about_music_unless_offered() {
+    let mut controller = Controller::new();
+    controller.connected_for_volume_sync(30).unwrap();
+    assert_eq!(
+        answer(&mut controller, &request(1, 1, 0x10, &[3])),
+        (0x0c, vec![3, 1, 0x0d])
+    );
+    assert_eq!(
+        answer(&mut controller, &request(2, 3, 0x31, &[1, 0, 0, 0, 0])).0,
+        0x0a
+    );
+    assert_eq!(answer(&mut controller, &request(3, 1, 0x30, &[])).0, 0x08);
+    assert!(!controller.playback_watched());
+    assert_eq!(
+        controller.playback_changed(PlaybackStatus::Playing, &mut [0; 32]),
+        Ok(0)
+    );
+}
 
 #[test]
 fn sets_volume_then_registers_and_reregisters_notification() {

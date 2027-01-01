@@ -1,0 +1,5 @@
+# The same bytes on every computer, so that the same source gives the same module.
+* text=auto eol=lf
+*.bin binary
+*.mp3 binary
+*.png binary

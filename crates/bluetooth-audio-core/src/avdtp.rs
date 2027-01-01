@@ -65,6 +65,23 @@ impl SbcConfig {
         self.frequency_channel & 0x01 != 0
     }
 }
+/// Which SBC settings the source may agree to with a headset.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SbcPolicy {
+    /// Highest bitpool to agree to; the codec range still applies.
+    pub maximum_bitpool: u8,
+    /// Ask for joint stereo first instead of plain stereo.
+    pub prefer_joint: bool,
+}
+
+impl SbcPolicy {
+    /// The device-proven default: bitpool 39, plain stereo first.
+    pub const STANDARD: Self = Self {
+        maximum_bitpool: crate::sbc::PREFERRED_MAX_BITPOOL,
+        prefer_joint: false,
+    };
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     State,
@@ -82,6 +99,7 @@ pub struct Source {
     pub local_seid: u8,
     pub remote_seid: u8,
     pub selected_sbc: SbcConfig,
+    pub sbc_policy: SbcPolicy,
     pub delay_reporting: bool,
     /// Most recent sink Delay Report in AVDTP 100-microsecond units.
     pub reported_delay_100us: u16,
@@ -113,7 +131,12 @@ pub struct Source {
 
 impl Source {
     pub const fn new(generation: u32) -> Self {
+        Self::with_policy(generation, SbcPolicy::STANDARD)
+    }
+
+    pub const fn with_policy(generation: u32, sbc_policy: SbcPolicy) -> Self {
         Self {
+            sbc_policy,
             generation,
             link: LinkState::Down,
             state: State::Idle,
@@ -183,6 +206,46 @@ impl Source {
         let payload = [self.remote_seid << 2];
         let len = self.command(SIGNAL_SUSPEND, &payload, out)?;
         self.state = State::Suspending;
+        Ok(len)
+    }
+
+    /// The highest SBC bitpool that the sink offered, once it has.
+    pub fn allowed_bitpool(&self) -> Option<u8> {
+        let [media, codec, _, _, _, maximum] = self.last_codec_caps;
+        // Audio, and SBC.
+        (media >> 4 == 0 && codec == 0 && maximum != 0).then_some(maximum)
+    }
+
+    /// Gives up on a SUSPEND that the sink never answered. The stream counts as
+    /// running again, as after a refusal; an answer that still comes is ignored.
+    pub fn suspend_unanswered(&mut self) {
+        if self.state == State::Suspending {
+            self.pending_signal = 0;
+            self.state = State::Streaming;
+        }
+    }
+
+    /// The sink dropped the stream, by CLOSE or by closing the media channel.
+    pub fn stream_lost(&mut self) {
+        self.state = State::Idle;
+        self.local_in_use = false;
+        self.remote_seid = 0;
+        self.pending_signal = 0;
+        self.delay_reporting = false;
+        self.reported_delay_100us = 0;
+        self.media_connected = false;
+    }
+
+    /// Negotiates again on the same link after the sink dropped the stream.
+    pub fn reopen(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if self.link != LinkState::Connected
+            || self.state != State::Idle
+            || self.pending_signal != 0
+        {
+            return Err(Error::State);
+        }
+        let len = self.command(SIGNAL_DISCOVER, &[], out)?;
+        self.state = State::Discovering;
         Ok(len)
     }
 
@@ -360,6 +423,13 @@ impl Source {
     ) -> Result<usize, Error> {
         if signal != self.pending_signal || transaction != self.pending_transaction {
             // A late or duplicate answer to a command that is no longer pending.
+            if signal == SIGNAL_SUSPEND
+                && matches!(self.state, State::Streaming | State::Suspending)
+            {
+                // We had given up on it, but the sink did pause: START is due.
+                self.pending_signal = 0;
+                self.state = State::Open;
+            }
             return Ok(0);
         }
         self.pending_signal = 0;
@@ -479,13 +549,18 @@ impl Source {
                 && value[0] & 0x0f == 0
                 && value[1] == 0
             {
-                // Prefer plain stereo; fall back to joint stereo for sinks
-                // that only implement it. Both are encoded at 44.1 kHz,
+                // The policy names the preferred channel mode (plain stereo by
+                // default); the other one is the fallback. Both are encoded at 44.1 kHz,
                 // 16 blocks, 8 subbands, Loudness.
-                let frequency_channel = if value[2] & 0x22 == 0x22 {
-                    0x22
-                } else if value[2] & 0x21 == 0x21 {
-                    0x21
+                let (first, second) = if self.sbc_policy.prefer_joint {
+                    (0x21, 0x22)
+                } else {
+                    (0x22, 0x21)
+                };
+                let frequency_channel = if value[2] & first == first {
+                    first
+                } else if value[2] & second == second {
+                    second
                 } else {
                     0
                 };
@@ -493,11 +568,12 @@ impl Source {
                 // The live encode path (MP3 decode + resample + SBC) shares
                 // one Cortex-M33 with the Bluetooth stack: selecting the
                 // peer's maximum bitpool starved playback on Xiaomi Buds 6.
-                // Cap the selection at the device-proven REDMI value.
+                // The standard policy caps the selection at the device-proven
+                // REDMI value.
                 let maximum_bitpool = value[5]
-                    .min(crate::sbc_tone_frames::MAX_BITPOOL)
-                    .min(crate::sbc_tone_frames::PREFERRED_MAX_BITPOOL);
-                let minimum_bitpool = value[4].max(crate::sbc_tone_frames::MIN_BITPOOL);
+                    .min(crate::sbc::MAX_BITPOOL)
+                    .min(self.sbc_policy.maximum_bitpool);
+                let minimum_bitpool = value[4].max(crate::sbc::MIN_BITPOOL);
                 if frequency_channel != 0 && shape == 0x15 && minimum_bitpool <= maximum_bitpool {
                     found = Some(SbcConfig {
                         frequency_channel,
@@ -591,8 +667,8 @@ impl Source {
                     0,
                     0x22,
                     0x15,
-                    crate::sbc_tone_frames::MIN_BITPOOL,
-                    crate::sbc_tone_frames::MAX_BITPOOL,
+                    crate::sbc::MIN_BITPOOL,
+                    crate::sbc::MAX_BITPOOL,
                     CATEGORY_DELAY_REPORTING,
                     0,
                 ];
@@ -637,13 +713,7 @@ impl Source {
                     return response(transaction, signal, MSG_REJECT, &[ERROR_BAD_ACP_SEID], out);
                 }
                 let len = response(transaction, signal, MSG_ACCEPT, &[], out)?;
-                self.state = State::Idle;
-                self.local_in_use = false;
-                self.remote_seid = 0;
-                self.pending_signal = 0;
-                self.delay_reporting = false;
-                self.reported_delay_100us = 0;
-                self.media_connected = false;
+                self.stream_lost();
                 Ok(len)
             }
             SIGNAL_DELAY_REPORT => {
@@ -671,7 +741,7 @@ impl Source {
                 Ok(len)
             }
             SIGNAL_SUSPEND if self.valid_local_seid(payload) => {
-                if self.state != State::Streaming {
+                if !matches!(self.state, State::Streaming | State::Suspending) {
                     return response(
                         transaction,
                         signal,
@@ -681,6 +751,10 @@ impl Source {
                     );
                 }
                 let len = response(transaction, signal, MSG_ACCEPT, &[], out)?;
+                if self.state == State::Suspending {
+                    // Both sides asked at once; that settles our own request.
+                    self.pending_signal = 0;
+                }
                 self.state = State::Open;
                 Ok(len)
             }

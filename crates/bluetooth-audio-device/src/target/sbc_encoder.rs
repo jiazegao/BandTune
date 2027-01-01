@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use canopus_target_private::{bt_alloc, bt_free};
+use band10_firmware::{bt_alloc, bt_free};
 
 unsafe extern "C" {
     fn canopus_sbc_encoder_size() -> u32;
@@ -12,6 +12,7 @@ unsafe extern "C" {
         bitpool: u8,
         joint: u32,
     ) -> *mut c_void;
+    fn canopus_sbc_encoder_set_bitpool(context: *mut c_void, bitpool: u32) -> i32;
     fn canopus_sbc_encoder_encode(
         context: *mut c_void,
         pcm: *const i16,
@@ -49,8 +50,13 @@ impl SbcEncoder {
         })
     }
 
-    pub fn bitpool(&self) -> u8 {
-        self.bitpool
+    /// From the next frame on. The filter keeps what it remembers of the sound, so nobody hears
+    /// the change itself.
+    pub fn set_bitpool(&mut self, bitpool: u8) {
+        // SAFETY: the context lives as long as the encoder.
+        if unsafe { canopus_sbc_encoder_set_bitpool(self.context, bitpool.into()) } == 0 {
+            self.bitpool = bitpool;
+        }
     }
 
     pub fn encode(&mut self, pcm: &[i16; 256], output: &mut [u8]) -> Result<usize, i32> {

@@ -1,18 +1,13 @@
 //! Metadata for the reconnect button. All file I/O runs on the module/page owner.
 
+use super::files::{HEADPHONES, HEADPHONES_NEW, read_all, read_back, replace, write_all};
 use canopus_abi::ContextV1;
 use canopus_bluetooth_audio_core::{Peer, peer};
-use canopus_target_private::{
-    O_RDONLY, nuttx_close, nuttx_create, nuttx_open, nuttx_read, nuttx_rename, nuttx_unlink,
-    nuttx_write,
-};
 use core::{
     ffi::c_void,
     sync::atomic::{AtomicPtr, Ordering},
 };
 
-const PATH: &[u8] = b"/data/canopus_btaudio_peer.bin\0";
-const TEMP_PATH: &[u8] = b"/data/canopus_btaudio_peer.tmp\0";
 static mut SAVED: Option<[u8; peer::RECORD_SIZE]> = None;
 static CONTEXT: AtomicPtr<ContextV1> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -28,7 +23,8 @@ pub fn schedule_flush() {
 }
 
 unsafe extern "C" fn flush_task(_ctx: *const ContextV1, _argument: *mut c_void) {
-    let Some(remembered) = super::runtime::try_with_core(|core| core.controller.model.remembered) else {
+    let Some(remembered) = super::runtime::try_with_core(|core| core.controller.model.remembered)
+    else {
         schedule_flush();
         return;
     };
@@ -41,19 +37,17 @@ unsafe extern "C" fn flush_task(_ctx: *const ContextV1, _argument: *mut c_void) 
 
 pub fn load() -> Option<Peer> {
     unsafe { SAVED = None };
-    let fd = unsafe { nuttx_open(PATH.as_ptr(), O_RDONLY) };
-    if fd < 0 {
-        return None;
+    let (mut bytes, mut found) = ([0; peer::RECORD_SIZE], None);
+    read_back(HEADPHONES, HEADPHONES_NEW, |fd| {
+        found = (read_all(fd, &mut bytes) == bytes.len() as i32)
+            .then(|| peer::decode(&bytes))
+            .flatten();
+        found.is_some()
+    });
+    if found.is_some() {
+        unsafe { SAVED = Some(bytes) };
     }
-    let mut bytes = [0u8; peer::RECORD_SIZE];
-    let read = unsafe { nuttx_read(fd, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-    unsafe { nuttx_close(fd) };
-    if read != bytes.len() as i32 {
-        return None;
-    }
-    let remembered = peer::decode(&bytes)?;
-    unsafe { SAVED = Some(bytes) };
-    Some(remembered)
+    found
 }
 
 pub fn flush(remembered: Option<Peer>) -> bool {
@@ -61,24 +55,12 @@ pub fn flush(remembered: Option<Peer>) -> bool {
         return true;
     };
     let bytes = peer::encode(&remembered);
-    if unsafe { SAVED == Some(bytes) } {
+    if unsafe { SAVED == Some(bytes) } || super::player_ui::forgets() {
         return true;
     }
-    unsafe { nuttx_unlink(TEMP_PATH.as_ptr()) };
-    // Same NuttX open flags used by the volume store: O_WRONLY | O_CREAT.
-    let fd = unsafe { nuttx_create(TEMP_PATH.as_ptr(), 2 | 4, 0o600) };
-    if fd < 0 {
-        return false;
+    let done = replace(HEADPHONES, HEADPHONES_NEW, |fd| write_all(fd, &bytes));
+    if done {
+        unsafe { SAVED = Some(bytes) };
     }
-    let written = unsafe { nuttx_write(fd, bytes.as_ptr().cast(), bytes.len() as u32) };
-    let closed = unsafe { nuttx_close(fd) };
-    if written != bytes.len() as i32
-        || closed != 0
-        || unsafe { nuttx_rename(TEMP_PATH.as_ptr(), PATH.as_ptr()) } != 0
-    {
-        unsafe { nuttx_unlink(TEMP_PATH.as_ptr()) };
-        return false;
-    }
-    unsafe { SAVED = Some(bytes) };
-    true
+    done
 }

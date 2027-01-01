@@ -4,6 +4,8 @@ use canopus_bluetooth_audio_core::mp3::{
 
 const MP3: &[u8] = include_bytes!("fixtures/tone-44100-stereo.mp3");
 const MP3_48K: &[u8] = include_bytes!("fixtures/tone-48000-stereo.mp3");
+/// One second. It begins and ends with a whole frame, so repeating it makes a longer song.
+const MP3_24K: &[u8] = include_bytes!("fixtures/tone-24000-stereo.mp3");
 
 #[test]
 fn decodes_mp3_frames_and_converts_to_stereo_s16() {
@@ -248,11 +250,8 @@ fn assert_complete_resampled_packetization(
 }
 
 #[test]
-fn packetizes_complete_packaged_24khz_stream_without_losing_pcm_carry() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../watchfaces/bluetooth-audio/long_test_audio.bin");
-    let mp3 = std::fs::read(path).unwrap();
-    assert_complete_resampled_packetization(&mp3, 24_000, 576);
+fn packetizes_complete_24khz_stream_without_losing_pcm_carry() {
+    assert_complete_resampled_packetization(&MP3_24K.repeat(100), 24_000, 576);
 }
 
 #[test]
@@ -261,11 +260,8 @@ fn packetizes_complete_48khz_stream_without_losing_pcm_carry() {
 }
 
 #[test]
-fn resamples_packaged_24khz_mp3_for_44100hz_sbc() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../watchfaces/bluetooth-audio/long_test_audio.bin");
-    let mp3 = std::fs::read(path).unwrap();
-    assert_resampled_stream(&mp3, 24_000);
+fn resamples_24khz_mp3_for_44100hz_sbc() {
+    assert_resampled_stream(MP3_24K, 24_000);
 }
 
 #[test]
@@ -273,10 +269,23 @@ fn resamples_48khz_mp3_for_44100hz_sbc() {
     assert_resampled_stream(MP3_48K, 48_000);
 }
 
-fn packaged_mp3() -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../watchfaces/bluetooth-audio/long_test_audio.bin");
-    std::fs::read(path).unwrap()
+/// A song of more than a minute behind a tag with a large picture, as music files have it.
+fn tagged_mp3() -> Vec<u8> {
+    let picture = 300 * 1024;
+    let mut mp3 = b"ID3\x03\x00\x00".to_vec();
+    mp3.extend((0..4).map(|shift| ((picture >> (21 - 7 * shift)) & 0x7f) as u8));
+    let mut noise = 0x2545_F491_u32;
+    mp3.extend((0..picture).map(|_| {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        noise as u8
+    }));
+    for _ in 0..70 {
+        mp3.extend_from_slice(MP3);
+        mp3.extend_from_slice(MP3_24K);
+    }
+    mp3
 }
 
 /// Decodes `mp3` through `Mp3ByteStream`, offering at most `chunk` bytes per
@@ -314,7 +323,7 @@ fn decode_stream(mp3: &[u8], chunk: usize) -> (Vec<i16>, usize) {
 
 #[test]
 fn window_refills_do_not_change_decoded_pcm() {
-    let mp3 = packaged_mp3();
+    let mp3 = tagged_mp3();
     let (pump_sized, pump_skipped) = decode_stream(&mp3, 512);
     let (odd_sized, odd_skipped) = decode_stream(&mp3, 97);
     assert!(pump_sized.len() > 44_100 * 2 * 60);
@@ -324,7 +333,7 @@ fn window_refills_do_not_change_decoded_pcm() {
 
 #[test]
 fn skips_id3v2_tag_without_scanning_its_payload() {
-    let mp3 = packaged_mp3();
+    let mp3 = tagged_mp3();
     assert_eq!(&mp3[..3], b"ID3");
     let tag = 10
         + mp3[6..10]
@@ -332,7 +341,6 @@ fn skips_id3v2_tag_without_scanning_its_payload() {
             .fold(0usize, |size, byte| size << 7 | usize::from(*byte));
     assert!(tag > REQUIRED_INPUT_WINDOW);
 
-    // The packaged file starts with a large ID3v2 tag carrying cover art.
     let audio = &mp3[tag..tag + 64 * 1024];
     let (tagged, skipped) = decode_stream(&mp3[..tag + audio.len()], 512);
     assert!(!tagged.is_empty());

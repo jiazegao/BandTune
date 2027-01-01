@@ -3,7 +3,7 @@
 //! The firmware delivers adapter/L2CAP/timer callbacks from the Bluetooth
 //! context while UI events arrive from the miwear context. Cross-context state
 //! lives in atomics exactly like the legacy bridge; the mutable core state
-//! machines (controller, AVDTP source, tone packetizer) are guarded by a
+//! machines (controller, AVDTP source, player) are guarded by a
 //! spinlock that callbacks acquire non-blockingly and actions acquire
 //! blockingly. A callback that loses the race is dropped and counted rather
 //! than blocking the Bluetooth stack.
@@ -11,13 +11,10 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use super::bluetooth::DevicePlatform;
+use band10_firmware::bt_alloc;
 use canopus_bluetooth_audio_core::{Controller, avdtp, avrcp, media};
-use canopus_target_private::bt_alloc;
-
-pub const MAGIC: u32 = 0x4241_5541; // "BAUA"
 
 pub const REGISTRATION_NONE: u32 = 0;
-pub const REGISTRATION_ACTIVE: u32 = 1;
 pub const REGISTRATION_COMPLETE: u32 = 2;
 pub const REGISTRATION_FAILED: u32 = 3;
 
@@ -47,8 +44,9 @@ pub const AVRCP_DISCONNECTING: u32 = 3;
 pub const AVRCP_FAILED: u32 = 4;
 
 pub const MEDIA_FLAG_START_WHEN_CONNECTED: u32 = 1 << 0;
-pub const MEDIA_FLAG_FINISH_ON_TIMER: u32 = 1 << 1;
-pub const MEDIA_FLAG_EXTERNAL_STREAM: u32 = 1 << 2;
+pub const MEDIA_FLAG_SONG: u32 = 1 << 2;
+/// Stop was pressed while the answer to START was still on its way.
+pub const MEDIA_FLAG_CANCELLED: u32 = 1 << 3;
 
 // Peer flags (module-internal encoding of the connect/bond transaction).
 pub const FLAG_ADAPTER_REGISTERED: u32 = 1 << 0;
@@ -83,9 +81,7 @@ pub const ERR_ADAPTER_REGISTER: i32 = -1111;
 pub const ERR_TRANSPORT_STATE: i32 = -1112;
 pub const ERR_MEDIA_STATE: i32 = -1201;
 pub const ERR_MEDIA_ALLOC: i32 = -1202;
-pub const ERR_MEDIA_PACKET: i32 = -1203;
 pub const ERR_MEDIA_REMOTE: i32 = -1204;
-pub const ERR_MEDIA_TIMER: i32 = -1205;
 pub const ERR_AUDIO_DECODE: i32 = -1206;
 pub const ERR_AUDIO_CODEC: i32 = -1207;
 pub const ERR_AUDIO_QUEUE: i32 = -1208;
@@ -94,35 +90,32 @@ pub const ERR_AVRCP_PACKET: i32 = -1302;
 pub const ERR_AVRCP_REMOTE: i32 = -1303;
 pub const ERRNO_EIO: i32 = -5;
 pub const ERRNO_EBUSY: i32 = -16;
-pub const ERRNO_EINVAL: i32 = -22;
-pub const ERRNO_ENOSYS: i32 = -38;
 
 pub struct Core {
     pub controller: Controller<DevicePlatform>,
     pub source: avdtp::Source,
     pub avrcp: avrcp::Controller,
-    pub packetizer: Option<media::TonePacketizer>,
     pub signaling_out: [u8; 192],
     pub avrcp_out: [u8; 32],
     pub media_out: [u8; media::MAX_PACKET],
+    pub playback: &'static mut super::playback::Session,
 }
 
 impl Core {
     fn new(generation: u32) -> Self {
         Self {
             controller: Controller::new(DevicePlatform),
-            source: avdtp::Source::new(generation),
+            source: avdtp::Source::with_policy(generation, super::rate::policy()),
             avrcp: avrcp::Controller::new(),
-            packetizer: None,
             signaling_out: [0; 192],
             avrcp_out: [0; 32],
             media_out: [0; media::MAX_PACKET],
+            playback: super::playback::session(),
         }
     }
 }
 
 pub struct Runtime {
-    pub magic: u32,
     pub generation: u32,
     pub adapter: AtomicUsize,
     pub registration_state: AtomicU32,
@@ -189,23 +182,12 @@ pub struct Runtime {
     pub media_flow_reclaim_streak: AtomicU32,
     /// `signal << 8 | error code` of the last AVDTP command the sink refused.
     pub avdtp_reject: AtomicU32,
-    pub media_packets_sent: AtomicU32,
-    pub media_frames_sent: AtomicU32,
-    pub media_packets_target: AtomicU32,
-    pub media_frames_per_packet: AtomicU32,
-    pub media_pace_remainder: AtomicU32,
-    pub media_rtp_sequence: AtomicU32,
-    pub media_rtp_timestamp: AtomicU32,
-    pub media_timer_handle: AtomicU32,
-    pub media_timer_generation: AtomicU32,
     pub media_flags: AtomicU32,
     pub audio_timer_handle: AtomicU32,
     pub audio_timer_generation: AtomicU32,
     pub sdp_handle: AtomicU32,
     pub avrcp_sdp_handle: AtomicU32,
     pub sdp_registered: AtomicU32,
-    // Native app / lifecycle.
-    pub app: crate::app_registration::AppRegistration,
     pub core_filter_table: AtomicUsize,
     pub core_filter_handle: AtomicU32,
     pub resident: AtomicBool,
@@ -214,7 +196,6 @@ pub struct Runtime {
 impl Runtime {
     const fn const_new(generation: u32) -> Self {
         Self {
-            magic: MAGIC,
             generation,
             adapter: AtomicUsize::new(0),
             registration_state: AtomicU32::new(REGISTRATION_NONE),
@@ -268,22 +249,12 @@ impl Runtime {
             media_flow_reclaims: AtomicU32::new(0),
             media_flow_reclaim_streak: AtomicU32::new(0),
             avdtp_reject: AtomicU32::new(0),
-            media_packets_sent: AtomicU32::new(0),
-            media_frames_sent: AtomicU32::new(0),
-            media_packets_target: AtomicU32::new(0),
-            media_frames_per_packet: AtomicU32::new(0),
-            media_pace_remainder: AtomicU32::new(0),
-            media_rtp_sequence: AtomicU32::new(0),
-            media_rtp_timestamp: AtomicU32::new(0),
-            media_timer_handle: AtomicU32::new(0),
-            media_timer_generation: AtomicU32::new(0),
             media_flags: AtomicU32::new(0),
             audio_timer_handle: AtomicU32::new(0),
             audio_timer_generation: AtomicU32::new(0),
             sdp_handle: AtomicU32::new(0),
             avrcp_sdp_handle: AtomicU32::new(0),
             sdp_registered: AtomicU32::new(0),
-            app: crate::app_registration::AppRegistration::new(),
             core_filter_table: AtomicUsize::new(0),
             core_filter_handle: AtomicU32::new(0),
             resident: AtomicBool::new(false),

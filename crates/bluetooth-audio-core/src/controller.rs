@@ -21,7 +21,6 @@ pub trait Platform {
     fn create_bond(&mut self, address: Address) -> Result<(), Self::Error>;
     fn connect_avdtp(&mut self, address: Address) -> Result<(), Self::Error>;
     fn disconnect_avdtp(&mut self, address: Address) -> Result<(), Self::Error>;
-    fn play_test_tone(&mut self) -> Result<(), Self::Error>;
 }
 
 pub struct Controller<P> {
@@ -271,22 +270,21 @@ impl<P: Platform> Controller<P> {
 
     pub fn disconnected(&mut self, address: Address) {
         if self.model.connected.map(|p| p.address) != Some(address) {
+            // The channel closed without ever opening: the headphones are out of
+            // reach, busy or refused. The attempt has to end here, because
+            // `select_peer` ignores every tap until it does.
+            if self.model.connection == ConnectionState::Connecting
+                && self.model.selected.map(|p| p.address) == Some(address)
+            {
+                self.model.connection = ConnectionState::Failed;
+                self.model.touch();
+            }
             return;
         }
         self.model.connected = None;
         self.model.selected = None;
         self.model.connection = ConnectionState::Disconnected;
         self.model.stream = crate::StreamState::Idle;
-        self.model.details = Default::default();
         self.model.touch();
-    }
-
-    pub fn play_test_tone(&mut self) -> Result<(), P::Error> {
-        if self.model.connection != ConnectionState::Ready
-            || self.model.stream != crate::StreamState::Open
-        {
-            return Ok(());
-        }
-        self.platform.play_test_tone()
     }
 }

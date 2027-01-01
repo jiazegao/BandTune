@@ -1,125 +1,85 @@
-use canopus_bluetooth_audio_core::audio_input::{
-    AudioInput, FORMAT_MP3, FormatV1, InputError, InputRing, STATE_BUFFERING, STATE_CONFIGURED,
-    STATE_DRAINING, STATE_PAUSED, STATE_STOPPED,
-};
-
-fn mp3_format() -> FormatV1 {
-    FormatV1 {
-        struct_size: core::mem::size_of::<FormatV1>() as u32,
-        format: FORMAT_MP3,
-        sample_rate_hint: 44_100,
-        channels_hint: 2,
-        flags: 0,
-        reserved: [0; 3],
-    }
-}
+use canopus_bluetooth_audio_core::audio_input::*;
 
 #[test]
-fn ring_wraps_and_applies_backpressure_without_loss() {
-    let input = AudioInput::<8>::new();
-    input.open().unwrap();
-    input.set_format(&mp3_format()).unwrap();
-    assert_eq!(input.write(&[0, 1, 2, 3, 4, 5]).unwrap(), 6);
-    let mut first = [0u8; 4];
-    assert_eq!(input.consume(&mut first), 4);
-    assert_eq!(first, [0, 1, 2, 3]);
-    assert_eq!(input.write(&[6, 7, 8, 9, 10, 11]).unwrap(), 6);
-    assert_eq!(input.write(&[12]), Err(InputError::Again));
-    let mut rest = [0u8; 8];
-    assert_eq!(input.consume(&mut rest), 8);
-    assert_eq!(rest, [4, 5, 6, 7, 8, 9, 10, 11]);
-}
-
-#[test]
-fn ring_reset_invalidates_old_cursors_and_preserves_new_data() {
+fn the_ring_wraps_and_never_overwrites() {
     let ring = InputRing::<8>::new();
-    for epoch in 0..1024u32 {
-        let old = [epoch as u8; 6];
-        assert_eq!(ring.write(&old), old.len());
-        let mut prefix = [0u8; 2];
-        assert_eq!(ring.read(&mut prefix), prefix.len());
-        ring.reset();
-        assert_eq!(ring.used(), 0);
-
-        let new = [epoch.wrapping_add(1) as u8; 8];
-        assert_eq!(ring.write(&new), new.len());
-        let mut output = [0u8; 8];
-        assert_eq!(ring.read(&mut output), output.len());
-        assert_eq!(output, new);
-        assert_eq!(ring.used(), 0);
-    }
+    assert_eq!(ring.write(&[1, 2, 3, 4, 5, 6]), 6);
+    let mut out = [0; 8];
+    assert_eq!(ring.read(&mut out[..4]), 4);
+    assert_eq!(out[..4], [1, 2, 3, 4]);
+    // Six free places, two of them behind the end.
+    assert_eq!(ring.write(&[7, 8, 9, 10, 11, 12, 13]), 6);
+    assert_eq!((ring.used(), ring.free()), (8, 0));
+    assert_eq!(ring.write(&[99]), 0);
+    assert_eq!(ring.read(&mut out), 8);
+    assert_eq!(out, [5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_eq!(ring.read(&mut out), 0);
 }
 
 #[test]
-fn restored_volume_survives_stream_open() {
+fn a_song_goes_from_open_to_its_end() {
     let input = AudioInput::<16>::new();
-    input.restore_volume(37).unwrap();
-    assert_eq!(input.volume(), 37);
+    assert_eq!(input.write(&[1]), Err(InputError::Pipe));
+    assert_eq!(input.start(), Err(InputError::Invalid));
     input.open().unwrap();
-    assert_eq!(input.volume(), 37);
-    assert_eq!(input.restore_volume(101), Err(InputError::Invalid));
-}
-
-#[test]
-fn exclusive_open_and_control_lifecycle_are_enforced() {
-    let input = AudioInput::<16>::new();
-    input.open().unwrap();
-    assert_eq!(input.volume(), 100);
-    input.set_volume(42).unwrap();
-    assert_eq!(input.status().volume_percent, 42);
-    assert_eq!(input.set_volume(101), Err(InputError::Invalid));
     assert_eq!(input.open(), Err(InputError::Busy));
-    input.set_format(&mp3_format()).unwrap();
-    assert_eq!(input.state(), STATE_CONFIGURED);
-    assert!(input.decoded_format_matches(44_100, 2));
-    assert!(!input.decoded_format_matches(48_000, 2));
-    let configured_generation = input.generation();
+    assert_eq!(input.write(&[1; 12]), Ok(12));
+    assert_eq!(input.write(&[2; 12]), Ok(4));
+    assert_eq!(input.write(&[3]), Err(InputError::Again));
+    assert_eq!(input.drain(), Err(InputError::Invalid));
     input.start().unwrap();
-    assert!(input.generation() > configured_generation);
+    let song = input.generation();
+    input.mark_playing(song);
+    assert_eq!(input.state(), STATE_PLAYING);
+    input.mark_underrun(song);
     assert_eq!(input.state(), STATE_BUFFERING);
-    input.pause().unwrap();
-    assert_eq!(input.state(), STATE_PAUSED);
-    input.resume().unwrap();
-    assert_eq!(input.state(), STATE_BUFFERING);
-    input.write(&[1, 2, 3]).unwrap();
     input.drain().unwrap();
-    assert_eq!(input.state(), STATE_DRAINING);
-    assert!(input.mark_playing(input.generation(), 44_100, 2, 39));
-    assert_eq!(input.state(), STATE_DRAINING);
     assert_eq!(input.write(&[4]), Err(InputError::Pipe));
-    let mut bytes = [0; 3];
-    assert_eq!(input.consume(&mut bytes), 3);
-    input.mark_drained(input.generation(), true);
+    // The rest still plays; that does not change that it is the rest.
+    input.mark_playing(song);
+    input.mark_drained(song);
+    assert_eq!(input.state(), STATE_DRAINING);
+    let mut out = [0; 16];
+    assert_eq!(input.consume(&mut out), 16);
+    input.mark_drained(song);
     assert_eq!(input.state(), STATE_STOPPED);
-    input.close().unwrap();
-    input.open().unwrap();
+    input.close();
+    assert_eq!((input.state(), input.ring.used()), (STATE_CLOSED, 0));
 }
 
 #[test]
-fn stop_and_flush_invalidate_stale_work_and_clear_ring() {
+fn what_belongs_to_an_earlier_song_changes_nothing() {
     let input = AudioInput::<16>::new();
     input.open().unwrap();
-    input.set_format(&mp3_format()).unwrap();
-    input.write(&[1, 2, 3, 4]).unwrap();
-    let configured_generation = input.generation();
     input.start().unwrap();
-    input.stop().unwrap();
-    assert!(input.generation() > configured_generation);
-    assert_eq!(input.status().input_used, 0);
-    input.write(&[5, 6]).unwrap();
-    input.flush().unwrap();
-    assert_eq!(input.state(), STATE_CONFIGURED);
-    assert_eq!(input.status().input_used, 0);
+    let old = input.generation();
+    input.close();
+    input.open().unwrap();
+    input.start().unwrap();
+    let state = input.state();
+    input.mark_playing(old);
+    input.mark_underrun(old);
+    input.mark_drained(old);
+    input.fail(old);
+    assert_eq!(input.state(), state);
+    input.fail(input.generation());
+    assert_eq!(input.state(), STATE_ERROR);
+    assert_eq!(input.write(&[1]), Err(InputError::Io));
 }
 
 #[test]
-fn format_layout_and_reserved_fields_are_validated() {
-    let input = AudioInput::<16>::new();
+fn it_can_be_made_in_place() {
+    let mut place = core::mem::MaybeUninit::<AudioInput<16>>::uninit();
+    // SAFETY: fresh memory of the right size.
+    let input = unsafe {
+        place
+            .as_mut_ptr()
+            .cast::<u8>()
+            .write_bytes(0xa5, size_of::<AudioInput<16>>());
+        AudioInput::initialize_at(place.as_mut_ptr());
+        place.assume_init_ref()
+    };
+    assert_eq!((input.state(), input.ring.used()), (STATE_CLOSED, 0));
+    assert_eq!(input.generation(), AudioInput::<16>::new().generation());
     input.open().unwrap();
-    let mut format = mp3_format();
-    format.reserved[1] = 1;
-    assert_eq!(input.set_format(&format), Err(InputError::Invalid));
-    format = mp3_format();
-    format.struct_size -= 4;
-    assert_eq!(input.set_format(&format), Err(InputError::Invalid));
 }

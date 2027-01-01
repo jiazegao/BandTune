@@ -50,6 +50,20 @@ void *canopus_sbc_encoder_init(void *memory, uint32_t memory_size,
     return encoder;
 }
 
+/*
+ * Another bitpool from the next frame on. The filter keeps what it remembers of
+ * the sound; a new encoder has an empty memory, and that is heard as a click.
+ */
+int32_t canopus_sbc_encoder_set_bitpool(void *context, uint32_t bitpool)
+{
+    struct canopus_sbc_encoder *encoder = context;
+
+    if (encoder == NULL || bitpool < 2u || bitpool > 250u)
+        return -22;
+    encoder->sbc.bitpool = (uint8_t)bitpool;
+    return 0;
+}
+
 int32_t canopus_sbc_encoder_encode(void *context, const int16_t *pcm,
                                    uint32_t pcm_frames, uint8_t *output,
                                    uint32_t output_capacity)
