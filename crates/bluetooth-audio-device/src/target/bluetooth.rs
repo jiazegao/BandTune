@@ -969,8 +969,7 @@ unsafe extern "C" fn on_discovery_result(
     if result.is_null() || !flag(FLAG_DISCOVERY_ACTIVE) {
         return;
     }
-    // Bounded name read straight from the firmware payload.
-    let name = unsafe { discovery_name(result, 32) };
+    let name = unsafe { discovery_name(result) };
     let device = DiscoveredDevice {
         address: Address(unsafe { (*result).address }),
         name: DeviceName::from_bytes(name),

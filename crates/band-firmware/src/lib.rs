@@ -5,11 +5,12 @@
 //! [`is_this_firmware`] first: on any other firmware they hold something else. Callbacks that are
 //! published here stay until the band restarts.
 //!
-//! What is the same on all bands is in this folder, the rest in one folder for each kind of band.
-//! An address of 0 stands for something that has not been found in that firmware. The player does
-//! without it then.
+//! What is the same on all bands is in this folder. Each kind of band has a folder of its own with
+//! the rest: how its records look, and one table of addresses for each firmware. Comments that name
+//! an address mean the Band 10's 3.1.33, which was read first; the same function was then found in
+//! the other firmwares by comparing them.
 //!
-//! The form follows `canopus-target-private` of Canopus (AGPL-3.0), and so does most of what is
+//! The form follows `canopus-target-private` of Canopus (AGPL-3.0), and so does part of what is
 //! known about the newer bands.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -22,9 +23,9 @@ use core::ffi::c_void;
 macro_rules! call {
     ($symbol:ident, $ty:ty $(, $arg:expr)*) => {{
         #[allow(unused_unsafe)] // Some callers are already inside an unsafe block.
-        // SAFETY: the address holds a function of this type, see `addresses`.
+        // SAFETY: the address holds a function of this type, see the tables.
         unsafe {
-            let function: $ty = core::mem::transmute(fw::$symbol);
+            let function: $ty = core::mem::transmute(crate::fw::$symbol);
             function($($arg),*)
         }
     }};
@@ -42,12 +43,15 @@ use newer as fw;
 
 mod files;
 mod records;
+pub mod screen;
+mod service;
 mod shared;
 mod timers;
 
 pub use files::*;
 pub use fw::*;
 pub use records::*;
+pub use service::*;
 pub use shared::*;
 pub use timers::*;
 

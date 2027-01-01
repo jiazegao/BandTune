@@ -17,12 +17,14 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 // held up the music by 0.2 to 0.5 s. "hpwork" (224) takes the same kind of
 // jobs. So timers are kept here, end there, and are passed on the same way.
 
+type Job = [u32; fw::JOB_WORDS];
+
 /// Queues a job for "hpwork" with `work_queue`, which has 67 callers. The delay
 /// counts ticks of 100 us: drivers divide their interval in us by 100, as at
 /// 0x0c0f480c. A job that still waits is taken back first. The job's record is
-/// 32 bytes, all zero in the beginning; the function to call is at 0x18.
+/// all zero in the beginning; the function to call is at 0x18.
 unsafe fn queue_job(
-    job: *mut [u32; 8],
+    job: *mut Job,
     run: extern "C" fn(*mut c_void),
     argument: *mut c_void,
     delay_ms: u32,
@@ -33,7 +35,7 @@ unsafe fn queue_job(
     // It answers 0 whatever happens.
     call!(
         WORK_QUEUE,
-        unsafe extern "C" fn(i32, *mut [u32; 8], Run, *mut c_void, u64) -> i32,
+        unsafe extern "C" fn(i32, *mut Job, Run, *mut c_void, u64) -> i32,
         HPWORK,
         job,
         run,
@@ -47,7 +49,7 @@ unsafe fn queue_job(
 #[repr(C)]
 struct Timer {
     /// The system links these records into its own lists, also from interrupts.
-    job: UnsafeCell<[u32; 8]>,
+    job: UnsafeCell<Job>,
     /// 0 while free, [`CHANGING`] for a moment, otherwise the handle: a serial
     /// number, and in the lowest byte the place in [`TIMERS`], counted from 1.
     handle: AtomicU32,
@@ -66,7 +68,7 @@ const CHANGING: u32 = 0xff;
 
 static TIMERS: [Timer; TIMERS_MAX] = [const {
     Timer {
-        job: UnsafeCell::new([0; 8]),
+        job: UnsafeCell::new([0; fw::JOB_WORDS]),
         handle: AtomicU32::new(0),
         owner: AtomicPtr::new(null_mut()),
         run: AtomicPtr::new(null_mut()),
@@ -140,45 +142,11 @@ pub unsafe fn bt_timer_add(
     event: u8,
     run: *mut c_void,
     argument: *mut c_void,
-    tag: *const u8,
-    flags: u32,
+    _tag: *const u8,
+    _flags: u32,
 ) -> u32 {
     if owner.is_null() {
         return 0;
-    }
-    if fw::WORK_QUEUE == 0 && fw::TIMERS_HAVE_NAMES {
-        type Add = unsafe extern "C" fn(
-            *mut c_void,
-            u32,
-            u8,
-            *mut c_void,
-            *mut c_void,
-            *const u8,
-            u32,
-        ) -> u32;
-        return call!(
-            BT_TIMER_ADD,
-            Add,
-            owner,
-            delay_ms,
-            event,
-            run,
-            argument,
-            tag,
-            flags
-        );
-    }
-    if fw::WORK_QUEUE == 0 {
-        return call!(
-            BT_TIMER_ADD,
-            unsafe extern "C" fn(*mut c_void, u32, u8, *mut c_void, *mut c_void, u32) -> u32,
-            owner,
-            delay_ms,
-            event,
-            run,
-            argument,
-            flags
-        );
     }
     let free = |(_, timer): &(usize, &Timer)| {
         let claim = timer
@@ -210,10 +178,6 @@ pub unsafe fn bt_timer_add(
 
 /// Takes a timer back, frees its argument and clears the handle.
 pub unsafe fn bt_timer_cancel(handle: *mut u32) -> i32 {
-    if fw::WORK_QUEUE == 0 {
-        call!(BT_TIMER_CANCEL, unsafe extern "C" fn(*mut u32), handle);
-        return 0;
-    }
     let canceled = unsafe { handle.replace(0) };
     if let Some((_, argument)) = take(canceled) {
         unsafe { bt_free(argument) };

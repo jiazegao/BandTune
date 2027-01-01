@@ -8,6 +8,20 @@ pub type DiscoveryStateCallback = unsafe extern "C" fn(*mut core::ffi::c_void, i
 pub type DiscoveryResultCallback =
     unsafe extern "C" fn(*mut core::ffi::c_void, *const DiscoveryResult);
 
+/// The name in a search result, without the zero at its end.
+///
+/// # Safety
+/// `result` must be what the firmware hands to a callback, or NULL.
+pub unsafe fn discovery_name<'a>(result: *const DiscoveryResult) -> &'a [u8] {
+    const LONGEST: usize = 64;
+    let Some(result) = (unsafe { result.as_ref() }) else {
+        return &[];
+    };
+    let name = &result.name[..LONGEST];
+    let end = name.iter().position(|letter| *letter == 0);
+    &name[..end.unwrap_or(LONGEST)]
+}
+
 pub type PairRequestCallback = unsafe extern "C" fn(*mut core::ffi::c_void, *const u8);
 
 pub type PairDisplayCallback =
@@ -45,12 +59,6 @@ pub struct PairRequestFilter {
 }
 
 pub unsafe fn bt_adapter_get_instance() -> *mut c_void {
-    if fw::BT_ADAPTER_GET_INSTANCE != 0 {
-        return call!(
-            BT_ADAPTER_GET_INSTANCE,
-            unsafe extern "C" fn() -> *mut c_void
-        );
-    }
     unsafe { core::ptr::read_volatile(fw::BT_SHARED_ADAPTER as *const *mut c_void) }
 }
 
@@ -81,6 +89,16 @@ pub struct StockBuffer {
     pub route: u32,
     pub type_: u8,
     pub tag: u8,
+}
+
+/// A packet for L2CAP.
+pub unsafe fn bt_buffer_new(length: u16, headroom: u16) -> *mut StockBuffer {
+    call!(
+        BT_BUFFER_NEW,
+        unsafe extern "C" fn(u16, u16) -> *mut StockBuffer,
+        length,
+        headroom
+    )
 }
 
 pub unsafe fn stock_buffer_payload_mut(buffer: *mut StockBuffer) -> *mut u8 {
@@ -247,16 +265,7 @@ pub unsafe fn bt_queue_external(
 }
 
 pub fn bt_queue_free_addr() -> *mut c_void {
-    if fw::BT_QUEUE_FREE != 0 {
-        return fw::BT_QUEUE_FREE as *mut c_void;
-    }
-    free_argument as *const () as *mut c_void
-}
-
-/// Does what the firmware's own function of this kind does.
-extern "C" fn free_argument(_owner: i32, _event: i32, argument: *mut c_void) -> i32 {
-    unsafe { bt_free(argument) };
-    0
+    fw::BT_QUEUE_FREE as *mut c_void
 }
 
 pub unsafe fn bt_l2cap_owner() -> *mut c_void {
@@ -315,7 +324,7 @@ pub unsafe fn bt_gap_stock_receive(state: *mut c_void, packet: *mut u8, length: 
 /// higher priority.
 pub fn nuttx_storage_is_free() -> bool {
     // SAFETY: a word of the firmware's own data, there since it started.
-    fw::YAFFS_MUTEX == 0 || unsafe { core::ptr::read_volatile(fw::YAFFS_MUTEX as *const i16) > 0 }
+    unsafe { core::ptr::read_volatile(fw::YAFFS_MUTEX as *const i16) > 0 }
 }
 
 /// Whether a pointer can be an object of the firmware: in SRAM or in the PSRAM that holds its
@@ -362,15 +371,12 @@ pub fn bt_packets_in_radio(link: u16) -> Option<u16> {
 ///
 /// `nxsched_set_param` (0x0c0e86cc) is what `sched_setparam` (0x0c0e8708) and the
 /// firmware's own `pthread_setschedparam` end in. For process 0 it takes the running
-/// task, whose record is at 0x20093a80 (priority: byte 0x10), and changes it with
+/// task, whose record is at 0x20093a80, and changes it with
 /// `nxsched_set_priority` (0x0c0e8550, "sched/sched_setpriority.c").
 ///
 /// # Safety
 /// Only from a task, not from an interrupt.
 pub unsafe fn nuttx_set_own_priority(priority: u8) -> u8 {
-    if fw::NXSCHED_SET_PARAM == 0 || fw::THIS_TASK == 0 {
-        return 0;
-    }
     let before = unsafe { own_priority() };
     let wanted = i32::from(priority);
     call!(
@@ -384,9 +390,26 @@ pub unsafe fn nuttx_set_own_priority(priority: u8) -> u8 {
 
 /// The running task's priority.
 pub(crate) unsafe fn own_priority() -> u8 {
-    const PRIORITY: usize = 0x10;
     unsafe {
         let task = core::ptr::read_volatile(fw::THIS_TASK as *const *const u8);
-        core::ptr::read_volatile(task.add(PRIORITY))
+        core::ptr::read_volatile(task.add(fw::TASK_PRIORITY))
     }
+}
+
+/// How many bytes are free in the band's store for pictures, all pieces together.
+///
+/// The drawing code has a heap of 6 MB for them. The function that hands out its memory
+/// (0x0c2a1404, "lv_nuttx_image_cache.c") finds it through the word at 0x200a2508: that leads
+/// to a pointer, that one to a record, and a word in the record to the heap. A heap has its
+/// size in the word at 0x10 and what is in use in the word at 0x18, where `mm_malloc`
+/// (0x0c121ba4) counts. If it is full, the band throws icons away and reads them again later.
+///
+/// Only from the UI task, which alone draws.
+pub fn lvgl_free_picture_memory() -> u32 {
+    let free = || {
+        let record = memory_word(memory_word(fw::STORE)?)?;
+        let heap = memory_word(record.checked_add(fw::STORE_HEAP)?)?;
+        Some(memory_word(heap + 0x10)?.saturating_sub(memory_word(heap + 0x18)?))
+    };
+    free().map_or(0, |free| free as u32)
 }
