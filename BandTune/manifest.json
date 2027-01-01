@@ -1,0 +1,17 @@
+{
+  "name": "BandTune 随环听",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "description": "Sends MP3 files from AstroBox to BandTune, the music player on the Xiaomi Band 10 NFC, and deletes songs there. 把 MP3 从 AstroBox 直接发送到手环 10 NFC 上的音乐播放器“随环听”，也可以批量删除手环上的歌曲。",
+  "author": "jiazegao",
+  "website": "https://github.com/jiazegao/BandTune",
+  "entry": "bandtune_plugin.wasm",
+  "wasi_version": 3,
+  "api_level": 4,
+  "permissions": [
+    "canopusconnect.send",
+    "canopusconnect.listen",
+    "device"
+  ],
+  "additional_files": []
+}
