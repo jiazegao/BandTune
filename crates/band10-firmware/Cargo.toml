@@ -1,0 +1,6 @@
+[package]
+name = "band10-firmware"
+description = "The functions of firmware 3.1.33 of the Xiaomi Smart Band 10 that the player calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
