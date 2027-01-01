@@ -582,8 +582,11 @@ pub fn percent_to_absolute(percent: u32) -> u8 {
         .div_ceil(100) as u8
 }
 
-pub fn absolute_to_percent(volume: u8) -> u32 {
-    u32::from(volume.min(MAX_VOLUME))
-        .saturating_mul(100)
-        .div_ceil(MAX_VOLUME as u32)
+pub const fn absolute_to_percent(volume: u8) -> u32 {
+    let volume = if volume < MAX_VOLUME {
+        volume
+    } else {
+        MAX_VOLUME
+    };
+    (volume as u32 * 100).div_ceil(MAX_VOLUME as u32)
 }

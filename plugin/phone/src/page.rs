@@ -1,7 +1,10 @@
 //! The plugin's page as plain data. The plugin turns it into AstroBox's elements; the tests
 //! and the preview read it as it is.
 
+mod player;
+
 use crate::app::{App, Deleting, Item, OnBand, Player, Progress, State, worth_another_try};
+use crate::desk::Tab;
 use crate::sender::{Missing, Problem};
 use crate::song::Unusable;
 use band_upload::wire::Status;
@@ -18,6 +21,14 @@ pub enum Kind {
     Progress,
     Separator,
     Checkbox,
+    Switch,
+    Slider,
+    Grid,
+    /// Holds the two below it.
+    Tabs,
+    TabList,
+    Tab,
+    TabPanel,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +45,8 @@ pub enum Style {
     /// Keeps its size when a row gets narrow.
     Firm,
     MaxWidth(u32),
+    /// As many equal columns as fit, each at least so wide.
+    Columns(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,19 +70,24 @@ const QUIET: &str = "var(--gray-11)";
 const BAD: &str = "var(--red-11)";
 const NOTE: &str = "var(--amber-11)";
 
+/// What clicks and changes are called. Some have more behind a colon, see [`click::on`].
 pub mod click {
+    use band_upload::wire::Address;
+
+    // For the plugin itself.
     pub const ADD: &str = "add";
     pub const ADD_SEVERAL: &str = "several";
     pub const LOOK: &str = "look";
+
+    // The songs.
     pub const STOP: &str = "stop";
     pub const CLEAR: &str = "clear";
-    /// Followed by the number of the song.
-    pub const REMOVE: &str = "remove:";
-    /// Followed by the address.
-    pub const DEVICE: &str = "device:";
-    /// Followed by the mark of the song in eight digits, see [`mark`]. Also the name of
-    /// a change.
-    pub const TICK: &str = "tick:";
+    /// The number of the song.
+    pub const REMOVE: &str = "remove";
+    /// The address of the band.
+    pub const DEVICE: &str = "device";
+    /// The mark of the song in eight digits. Also the name of a change.
+    pub const TICK: &str = "tick";
     pub const TICK_ALL: &str = "all";
     pub const TICK_NONE: &str = "none";
     /// Asks whether the person is sure.
@@ -77,8 +95,56 @@ pub mod click {
     pub const DELETE_NOW: &str = "delete now";
     pub const KEEP: &str = "keep";
 
-    pub fn mark(click: &str) -> Option<u32> {
-        u32::from_str_radix(click.strip_prefix(TICK)?, 16).ok()
+    /// `songs`, `playlists`, `sound` or `headphones`.
+    pub const TAB: &str = "tab";
+    /// Tries once more.
+    pub const AGAIN: &str = "again";
+
+    // The playlists. Songs have their keys in sixteen digits.
+    /// The number of the list; 0 is the library.
+    pub const OPEN: &str = "open";
+    pub const ORDER: &str = "order";
+    /// `on` or `off`: songs are chosen for the list.
+    pub const CHOOSE: &str = "choose";
+    /// Puts a song into the list, or takes it out. Also the name of a change.
+    pub const PUT: &str = "put";
+    pub const TAKE: &str = "take";
+    pub const UP: &str = "up";
+    pub const DOWN: &str = "down";
+
+    // The sound.
+    /// `up` or `down`; nothing for the slider's change.
+    pub const VOLUME: &str = "volume";
+    pub const QUALITY: &str = "quality";
+    pub const JOINT: &str = "joint";
+    pub const RESERVE: &str = "ready";
+    pub const SLEEP: &str = "sleep";
+
+    // The headphones. Their addresses have twelve digits.
+    pub const SEARCH: &str = "search";
+    pub const STOP_SEARCH: &str = "stop search";
+    pub const CONNECT: &str = "connect";
+    pub const DISCONNECT: &str = "disconnect";
+    pub const PAIR_AGAIN: &str = "pair again";
+    /// Asks whether the person is sure.
+    pub const UNPAIR: &str = "unpair";
+    pub const UNPAIR_NOW: &str = "unpair now";
+    pub const STAY_PAIRED: &str = "stay paired";
+
+    pub fn on(name: &str, what: impl std::fmt::Display) -> String {
+        format!("{name}:{what}")
+    }
+
+    pub fn digits(address: Address) -> String {
+        address.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    pub fn address(digits: &str) -> Option<Address> {
+        if digits.len() != 12 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        let number = u64::from_str_radix(digits, 16).ok()?;
+        number.to_be_bytes()[2..].try_into().ok()
     }
 }
 
@@ -95,6 +161,16 @@ pub fn checked(payload: &str) -> Option<bool> {
         (false, true) => Some(false),
         _ => None,
     }
+}
+
+/// Where a slider stands now: AstroBox says `{"value":"42"}`.
+pub fn value(payload: &str) -> Option<f64> {
+    let payload: String = payload.split_whitespace().collect();
+    let (_, value) = payload.split_once("\"value\":").unwrap_or(("", &payload));
+    let value = value.trim_start_matches(['"', '[']);
+    let end = value.find(|c: char| !c.is_ascii_digit() && !"+-.".contains(c));
+    let value = value[..end.unwrap_or(value.len())].parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
 }
 
 impl View {
@@ -157,6 +233,18 @@ impl View {
             .child(label);
         button.click = Some(click.into());
         button
+    }
+
+    /// A button that cannot be clicked now keeps its place.
+    fn only_if(mut self, possible: bool) -> Self {
+        if !possible {
+            (self.click, self.change, self.disabled) = (None, None, true);
+        }
+        self
+    }
+
+    fn separator() -> Self {
+        Self::new(Kind::Separator).prop("size", "4")
     }
 
     fn badge(text: impl Into<String>, color: &str) -> Self {
@@ -226,14 +314,52 @@ impl Words {
     }
 }
 
-pub fn page(app: &App) -> View {
+/// `now` is the time for what is only shown for a moment.
+pub fn page(app: &App, now: u64) -> View {
     let words = Words {
         chinese: app.chinese,
     };
-    View::column(16)
+    let page = View::column(16)
         .style(Style::MaxWidth(720))
-        .child(band(app, words))
-        .maybe(app.device().is_some().then(|| queue(app, words)))
+        .child(band(app, words));
+    if app.device().is_none() {
+        return page;
+    }
+    let tab = app.tab();
+    if tab == Tab::Songs && !matches!(app.player(), Player::Here { .. }) {
+        return songs(app, words, page);
+    }
+    let tabs = [
+        (Tab::Songs, "songs", "Songs", "歌曲"),
+        (Tab::Playlists, "playlists", "Playlists", "歌单"),
+        (Tab::Sound, "sound", "Audio", "音频"),
+        (Tab::Headphones, "headphones", "Headphones", "耳机"),
+    ];
+    let open = tabs.iter().find(|one| one.0 == tab).map_or("", |one| one.1);
+    let list = tabs.iter().fold(
+        View::new(Kind::TabList).prop("size", "2"),
+        |list, (_, name, english, chinese)| {
+            let mut one = View::new(Kind::Tab).prop("value", *name);
+            one.text = Some(words.say(english, chinese));
+            one.click = Some(click::on(click::TAB, name));
+            list.child(one)
+        },
+    );
+    let inside = View::column(16).style(Style::PaddingY(16));
+    let inside = match tab {
+        Tab::Songs => songs(app, words, inside),
+        _ => player::page(app, words, now, inside),
+    };
+    page.child(
+        View::new(Kind::Tabs)
+            .prop("value", open)
+            .child(list)
+            .child(View::new(Kind::TabPanel).prop("value", open).child(inside)),
+    )
+}
+
+fn songs(app: &App, words: Words, page: View) -> View {
+    page.child(queue(app, words))
         .maybe((!app.songs().is_empty()).then(|| list(app, words)))
 }
 
@@ -308,7 +434,7 @@ fn band(app: &App, words: Words) -> View {
         .iter()
         .filter(|other| other.address != device.address);
     others.fold(card, |card, other| {
-        let click = format!("{}{}", click::DEVICE, other.address);
+        let click = click::on(click::DEVICE, &other.address);
         card.child(View::row().child(View::button(&other.name, click, "outline", "gray")))
     })
 }
@@ -378,7 +504,7 @@ fn queue(app: &App, words: Words) -> View {
         let progress = progress
             .filter(|(id, _)| *id == item.id)
             .map(|(_, progress)| progress);
-        card = card.child(View::new(Kind::Separator).prop("size", "4"));
+        card = card.child(View::separator());
         card = card.child(song(item, progress, words));
     }
     let over = app.items().len() - running;
@@ -387,12 +513,11 @@ fn queue(app: &App, words: Words) -> View {
     if running == 0 && over == 0 {
         return card;
     }
-    card.child(View::new(Kind::Separator).prop("size", "4"))
-        .child(
-            View::row()
-                .maybe((running != 0).then(|| View::button(&stop, click::STOP, "soft", "red")))
-                .maybe((over != 0).then(|| View::button(&clear, click::CLEAR, "soft", "gray"))),
-        )
+    card.child(View::separator()).child(
+        View::row()
+            .maybe((running != 0).then(|| View::button(&stop, click::STOP, "soft", "red")))
+            .maybe((over != 0).then(|| View::button(&clear, click::CLEAR, "soft", "gray"))),
+    )
 }
 
 fn song(item: &Item, progress: Option<Progress>, words: Words) -> View {
@@ -417,7 +542,7 @@ fn song(item: &Item, progress: Option<Progress>, words: Words) -> View {
         .child(View::line(&item.title, 15, TEXT))
         .child(View::line(below, 13, QUIET));
     let remove = matches!(item.state, State::Waiting | State::Reading).then(|| {
-        let click = format!("{}{}", click::REMOVE, item.id);
+        let click = click::on(click::REMOVE, item.id);
         View::button(&words.say("Remove", "移除"), click, "ghost", "gray")
     });
     let row = View::row()
@@ -581,27 +706,36 @@ fn failed(problem: &Problem, words: Words) -> String {
     }
 }
 
+/// So many songs are shown at most.
+const MOST: usize = 300;
+
 /// What is on the band, and how to get rid of it.
 fn list(app: &App, words: Words) -> View {
-    const MOST: usize = 300;
     /// With more songs the buttons are also below them.
     const LONG: usize = 8;
-    let separator = || View::new(Kind::Separator).prop("size", "4");
     let card = View::card().child(View::heading(words.say("On the band", "手环上的歌曲")));
     let mut card = card.child(delete(app, words));
     for song in app.songs().iter().take(MOST) {
-        card = card.child(separator()).child(entry(app, song, words));
+        // The names can be clicked as well: a checkbox is a small target on an iPad.
+        let click = click::on(click::TICK, format_args!("{:08x}", song.mark));
+        let click = app.can_tick().then_some(click);
+        let row = tick(song, app.is_ticked(song), click, words);
+        card = card.child(View::separator()).child(row);
     }
-    let more = app.songs().len().saturating_sub(MOST);
-    let more = (more != 0).then(|| match words.chinese {
-        true => format!("另有 {more} 首"),
-        false => format!("and {more} more"),
-    });
-    card = card.maybe(more.map(|text| View::text(text, 13, QUIET)));
+    card = card.maybe(and_more(app.songs().len(), words));
     if app.songs().len() > LONG {
-        card = card.child(separator()).child(delete(app, words));
+        card = card.child(View::separator()).child(delete(app, words));
     }
     card
+}
+
+fn and_more(songs: usize, words: Words) -> Option<View> {
+    let more = songs.saturating_sub(MOST);
+    let text = match words.chinese {
+        true => format!("另有 {more} 首"),
+        false => format!("and {more} more"),
+    };
+    (more != 0).then(|| View::text(text, 13, QUIET))
 }
 
 /// What was ticked, the button to delete it, and what comes of that.
@@ -716,31 +850,30 @@ fn not_deleted(problem: Problem, words: Words) -> String {
     }
 }
 
-fn entry(app: &App, song: &OnBand, words: Words) -> View {
+/// Title, artist and length of a song.
+fn names(song: &OnBand) -> View {
     let time = clock(song.length_ms);
     let below = match song.artist.as_str() {
         "" => time,
         artist => format!("{artist} · {time}"),
     };
-    let names = View::column(2)
+    View::column(2)
         .style(Style::Grow)
         .child(View::line(&song.title, 15, TEXT))
-        .child(View::line(below, 13, QUIET));
+        .child(View::line(below, 13, QUIET))
+}
+
+/// A song with a checkbox in front of it. Without a `click` nothing can be changed now.
+fn tick(song: &OnBand, ticked: bool, click: Option<String>, words: Words) -> View {
     let pack = (!song.own).then(|| View::badge(words.say("song pack", "歌曲包"), "gray"));
-    // The names can be clicked as well: a checkbox is a small target on an iPad.
-    let click = format!("{}{:08x}", click::TICK, song.mark);
-    let ticked = app.is_ticked(song);
     let mut tick = View::new(Kind::Checkbox)
         .prop("checked", ticked.to_string())
         .prop("size", "2")
         .prop("aria-label", &song.title)
         .style(Style::Firm);
-    let mut names = names;
-    if app.can_tick() {
-        (tick.change, names.click) = (Some(click.clone()), Some(click));
-    } else {
-        tick.disabled = true;
-    }
+    let mut names = names(song);
+    tick.disabled = click.is_none();
+    (tick.change, names.click) = (click.clone(), click);
     View::row().child(tick).child(names).maybe(pack)
 }
 

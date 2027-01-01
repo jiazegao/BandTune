@@ -1,6 +1,6 @@
 [package]
 name = "band-upload"
-description = "Takes songs from the AstroBox plugin into the music player's own folder on the band"
+description = "What the AstroBox plugin and the music player on the band say to each other, and how songs are taken in"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

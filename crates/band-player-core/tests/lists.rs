@@ -71,6 +71,31 @@ fn songs_go_in_and_out_of_each_list_alone() {
 }
 
 #[test]
+fn a_song_changes_its_place() {
+    let songs = [1, 2, 3, 4, 5];
+    for from in 0..5 {
+        for to in [0, 1, 2, 3, 4, 5, u16::MAX] {
+            let mut lists = Playlists::new();
+            songs.iter().for_each(|song| assert!(lists.add(2, *song)));
+            let mut want = songs.to_vec();
+            let song = want.remove(from);
+            want.insert(want.len().min(to.into()), song);
+            let changed = lists.place(2, song, to);
+            assert_eq!(lists.keys(2), want, "{from} to {to}");
+            assert_eq!(changed, want != songs);
+            // Once more changes nothing.
+            assert!(!lists.place(2, song, to));
+        }
+    }
+    let mut lists = Playlists::new();
+    assert!(!lists.place(0, 1, 0), "an empty list");
+    assert!(lists.add(0, 1) && !lists.place(0, 1, 7), "the only song");
+    assert!(!lists.place(0, 9, 0), "another song");
+    assert!(!lists.place(9, 1, 0), "no such list");
+    assert_eq!(lists.keys(0), [1]);
+}
+
+#[test]
 fn the_file_brings_the_lists_back() {
     let mut lists = Playlists::new();
     for (list, songs) in [(0, 40_u64), (1, 0), (2, 32), (3, LISTED as u64)] {

@@ -59,8 +59,15 @@ pub fn level() -> u8 {
 /// 31, 39, 53, and round again.
 pub fn next_level() {
     let at = LEVELS.iter().position(|one| *one == level()).unwrap_or(0);
-    LEVEL.store(LEVELS[(at + 1) % LEVELS.len()], Ordering::Release);
-    forget_ceiling();
+    set_level(LEVELS[(at + 1) % LEVELS.len()]);
+}
+
+/// The next packet has it already. Nothing else than the [`LEVELS`].
+pub fn set_level(level: u8) {
+    if LEVELS.contains(&level) {
+        LEVEL.store(level, Ordering::Release);
+        forget_ceiling();
+    }
 }
 
 pub fn reserve_ms() -> u32 {
@@ -71,6 +78,13 @@ pub fn reserve_ms() -> u32 {
 pub fn next_reserve() {
     let next = (RESERVE.load(Ordering::Acquire) + 1) % RESERVES.len() as u8;
     RESERVE.store(next, Ordering::Release);
+}
+
+/// Nothing else than the [`RESERVES`].
+pub fn set_reserve(ms: u32) {
+    if let Some(at) = RESERVES.iter().position(|one| *one == ms) {
+        RESERVE.store(at as u8, Ordering::Release);
+    }
 }
 
 /// Joint stereo and the reserve, in one byte of the settings file.
@@ -95,6 +109,6 @@ pub fn joint() -> bool {
 }
 
 /// Takes effect when the next connection is configured.
-pub fn toggle_joint() {
-    JOINT.fetch_xor(true, Ordering::AcqRel);
+pub fn set_joint(on: bool) {
+    JOINT.store(on, Ordering::Release);
 }

@@ -92,7 +92,7 @@ fn go_on() {
         }
     }
     let mut shared = shared();
-    match (shared.app.busy(), shared.timer) {
+    match (shared.app.busy(now()), shared.timer) {
         (true, None) => shared.timer = Some(timer::set_interval(1000, "go on")),
         (false, Some(id)) => {
             timer::clear_timer(id);
@@ -116,10 +116,10 @@ fn draw(now_please: bool) {
         return;
     };
     // While something is going on, the timer brings the next chance.
-    if !now_please && shared.app.busy() && now() < shared.drawn_at + DRAW_MS {
+    if !now_please && shared.app.busy(now()) && now() < shared.drawn_at + DRAW_MS {
         return;
     }
-    let view = page::page(&shared.app);
+    let view = page::page(&shared.app, now());
     if shared.drawn.as_ref() == Some(&view) {
         return;
     }
@@ -140,6 +140,13 @@ fn element(view: &View) -> ui::Element {
         Kind::Progress => ui::ElementType::Progress,
         Kind::Separator => ui::ElementType::Separator,
         Kind::Checkbox => ui::ElementType::Checkbox,
+        Kind::Switch => ui::ElementType::Switch,
+        Kind::Slider => ui::ElementType::Slider,
+        Kind::Grid => ui::ElementType::Grid,
+        Kind::Tabs => ui::ElementType::TabsRoot,
+        Kind::TabList => ui::ElementType::TabsList,
+        Kind::Tab => ui::ElementType::TabsTrigger,
+        Kind::TabPanel => ui::ElementType::TabsContent,
     };
     let mut element = ui::Element::new(kind, view.text.as_deref());
     for (name, value) in &view.props {
@@ -158,6 +165,10 @@ fn element(view: &View) -> ui::Element {
             Style::Grow => element.flex_grow(1.0).min_width(0),
             Style::Firm => element.flex_shrink(0.0),
             Style::MaxWidth(width) => element.max_width(*width),
+            // In a place that is narrower than one column, it takes the whole width.
+            Style::Columns(least) => element.grid_template_columns(&format!(
+                "repeat(auto-fit, minmax(min({least}px, 100%), 1fr))"
+            )),
         };
     }
     if let Some(click) = &view.click {
@@ -253,34 +264,12 @@ impl event::Guest for Plugin {
             return String::new();
         }
         match id.as_str() {
-            click::TICK_ALL => shared().app.tick_all(true),
-            click::TICK_NONE => shared().app.tick_all(false),
-            click::DELETE => shared().app.ask_whether_sure(true),
-            click::KEEP => shared().app.ask_whether_sure(false),
-            click::DELETE_NOW => shared().app.delete(now()),
             click::ADD => pick(false).await,
             click::ADD_SEVERAL => pick(true).await,
-            click::LOOK => {
-                find_devices().await;
-            }
-            click::STOP => shared().app.stop(),
-            click::CLEAR => shared().app.clear(),
+            click::LOOK => find_devices().await,
             other => {
-                if let Some(mark) = click::mark(other) {
-                    let on = if changed {
-                        page::checked(&payload)
-                    } else {
-                        None
-                    };
-                    shared().app.tick(mark, on);
-                } else if let Some(id) = other
-                    .strip_prefix(click::REMOVE)
-                    .and_then(|id| id.parse().ok())
-                {
-                    shared().app.remove(id);
-                } else if let Some(address) = other.strip_prefix(click::DEVICE) {
-                    shared().app.choose(address, now());
-                }
+                let change = changed.then_some(payload.as_str());
+                shared().app.click(other, change, now());
             }
         }
         go_on();

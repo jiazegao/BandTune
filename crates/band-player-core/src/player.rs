@@ -277,13 +277,19 @@ impl Player {
     /// Off, 15, 30, 60, 90 minutes, and round again.
     pub fn next_sleep(&mut self, now_ms: u32) {
         let running = self.sleep_left(now_ms) > 0;
-        self.sleep = match self.sleep {
+        let next = match self.sleep {
             15 if running => 30,
             30 if running => 60,
             60 if running => 90,
             90 if running => 0,
             _ => 15,
         };
+        self.set_sleep(next, now_ms);
+    }
+
+    /// The sleep timer starts now, with at most 90 minutes. 0 switches it off.
+    pub fn set_sleep(&mut self, minutes: u8, now_ms: u32) {
+        self.sleep = minutes.min(90);
         self.sleep_end_ms = now_ms.wrapping_add(u32::from(self.sleep) * MINUTE_MS);
         self.resumed = false;
     }

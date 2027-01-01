@@ -14,7 +14,7 @@ use band_player_core::screens::{
     self, Action, Device, Forget, Headphones, LIST_SONGS, Notice, PAGE_NUMBERS, Page, Playback,
     Playlist, SongText, View,
 };
-use band_upload::wire::{MOST_MARKS, Marks};
+use band_upload::wire::{MOST_MARKS, Marks, Trouble};
 use band10_firmware::{TouchReport, touch_report};
 use canopus_abi::{CanopusContext, ContextV1, LOCALE_ZH_CN, LOCALE_ZH_TW, SVC_TIME, services_has};
 use canopus_bluetooth_audio_core::{
@@ -32,6 +32,8 @@ use super::{
     assets, audio_stream, bluetooth, pages, peer_store, playback, rate, sync_target_model,
     transport, upload, volume_store,
 };
+
+pub mod remote;
 
 const VERSION: &str = env!("PLAYER_VERSION");
 /// Four letters, quality, joint stereo, the list that plays, a zero, the play
@@ -287,10 +289,14 @@ struct Ui {
     /// How many songs had come from the phone at the last look at the packs.
     arrived: u32,
     saved: [u8; SETTINGS_BYTES],
+    /// Another number whenever songs or playlists have changed, for the phone.
+    edition: u8,
     /// The core could not start; shown instead of the headphones' state.
     refused: i32,
     /// The band was asked which headphones it is paired with.
     asked_band: bool,
+    /// What it said when the phone wanted to know.
+    paired: remote::Paired,
     forgetting: Forgetting,
 }
 
@@ -324,15 +330,17 @@ static mut UI: Ui = Ui {
     silenced: None,
     arrived: 0,
     saved: [0; SETTINGS_BYTES],
+    edition: 0,
     refused: 0,
     asked_band: false,
+    paired: remote::Paired::EMPTY,
     forgetting: Forgetting::No,
 };
 
 fn ui() -> &'static mut Ui {
-    // SAFETY: only `build`, `tap`, `visible`, `delete_marked` and `phone_tick` use it, one
-    // after another on the UI task. None of them calls another one, and while one of them
-    // waits, `pages::hold` keeps the timers from doing so.
+    // SAFETY: only `build`, `tap`, `visible`, `delete_marked`, `phone_tick` and the functions
+    // of `remote` use it, one after another on the UI task. None of them calls another one, and
+    // while one of them waits, `pages::hold` keeps the timers from doing so.
     unsafe { &mut *core::ptr::addr_of_mut!(UI) }
 }
 
@@ -425,20 +433,26 @@ fn visible(open: bool) {
         is_chinese(CONTEXT.load(Ordering::Acquire)),
         Ordering::Release,
     );
-    if !super::resident() || ui.refused != 0 {
-        ui.refused = if super::compatibility::taken() {
-            // Another module plays over Bluetooth already; leave everything alone.
-            ERR_HCI_POLICY
-        } else {
-            files::make_folder();
-            super::activate()
-        };
-        if ui.refused != 0 {
-            return; // The next opening tries again.
-        }
-        ui.before = Some(load(ui));
+    if (super::resident() && ui.refused == 0) || start(ui) {
+        look_for_songs(ui, false);
     }
-    look_for_songs(ui, false);
+}
+
+/// Starts the player after a restart of the band. False if that is not possible: then the next
+/// opening tries again.
+fn start(ui: &mut Ui) -> bool {
+    ui.refused = if super::compatibility::taken() {
+        // Another module plays over Bluetooth already; leave everything alone.
+        ERR_HCI_POLICY
+    } else {
+        files::make_folder();
+        super::activate()
+    };
+    if ui.refused != 0 {
+        return false;
+    }
+    ui.before = Some(load(ui));
+    true
 }
 
 fn now_ms() -> u32 {
@@ -462,6 +476,7 @@ fn look_for_songs(ui: &mut Ui, deleted: bool) {
 /// The songs or the playlists are not the same any more.
 fn read_lists_again(ui: &mut Ui) {
     (ui.all.read, ui.list.read) = (false, false);
+    ui.edition = ui.edition.wrapping_add(1);
     for (list, count) in (0..).zip(&mut ui.counts) {
         let songs = songs_of(Source::Playlist(list), &ui.library, &ui.playlists);
         *count = songs.count() as u16;
@@ -530,7 +545,7 @@ fn ask_band(ui: &mut Ui) {
     }
     let nobody = |core: &mut Core| core.controller.model.remembered.is_none();
     let paired = match with_core_within(LOOK, nobody) {
-        Some(true) => bluetooth::paired_headphones(),
+        Some(true) => bluetooth::paired_headphones().map(|all| all[0]),
         Some(false) => Ok(None),
         None => return,
     };
@@ -681,15 +696,28 @@ impl List {
     }
 }
 
+/// What an error number means to the listener.
+const fn trouble(error: i32) -> Trouble {
+    match error {
+        0 => Trouble::None,
+        ERR_HCI_POLICY => Trouble::OtherPlayer,
+        ERR_AUDIO_DECODE => Trouble::Song,
+        ERR_CODEC_UNSUPPORTED => Trouble::Unfit,
+        ERR_REMOTE | ERR_BOND_TIMEOUT => Trouble::NoAnswer,
+        ERRNO_EBUSY => Trouble::Busy,
+        code => Trouble::Code(code),
+    }
+}
+
 fn notice(error: i32) -> Option<Notice> {
-    Some(match error {
-        0 => return None,
-        ERR_HCI_POLICY => Notice::OtherPlayer,
-        ERR_AUDIO_DECODE => Notice::CannotReadSong,
-        ERR_CODEC_UNSUPPORTED => Notice::NoCommonFormat,
-        ERR_REMOTE | ERR_BOND_TIMEOUT => Notice::NoAnswer,
-        ERRNO_EBUSY => Notice::Busy,
-        code => Notice::Code(code),
+    Some(match trouble(error) {
+        Trouble::OtherPlayer => Notice::OtherPlayer,
+        Trouble::Song => Notice::CannotReadSong,
+        Trouble::Unfit => Notice::NoCommonFormat,
+        Trouble::NoAnswer => Notice::NoAnswer,
+        Trouble::Busy => Notice::Busy,
+        Trouble::Code(code) => Notice::Code(code),
+        Trouble::None | Trouble::NoHeadphones | Trouble::Leaving => return None,
     })
 }
 
@@ -1191,6 +1219,9 @@ fn tap(page: u32, code: u32) -> Option<u32> {
     if !super::resident() || ui.refused != 0 {
         return None;
     }
+    if matches!(action, Action::Play(_)) && !list.read {
+        return None; // The phone has changed the list, and the page does not show that yet.
+    }
     if !ui.told {
         tell_player(ui);
         if !ui.told {
@@ -1278,15 +1309,7 @@ fn tap(page: u32, code: u32) -> Option<u32> {
             save(ui);
         }
         Action::Joint => {
-            rate::toggle_joint();
-            with_core_soon(|core| {
-                if matches!(
-                    core.controller.model.connection,
-                    ConnectionState::Disconnected | ConnectionState::Failed
-                ) {
-                    core.source.sbc_policy = rate::policy();
-                }
-            });
+            set_joint(!rate::joint());
             save(ui);
         }
         Action::Reserve => {
@@ -1299,12 +1322,7 @@ fn tap(page: u32, code: u32) -> Option<u32> {
         Action::StopSearch => drop(with_core_soon(|core| core.controller.stop_scan().is_ok())),
         Action::Reconnect => drop(with_core_soon(|core| core.controller.reconnect().is_ok())),
         Action::PairAgain => drop(with_core_soon(|core| core.controller.pair_again().is_ok())),
-        Action::Disconnect => drop(with_core_soon(|core| {
-            if core.playback.starting() {
-                playback::lost(core);
-            }
-            core.controller.disconnect().is_ok()
-        })),
+        Action::Disconnect => drop(with_core_soon(hang_up)),
         Action::Device(key) => drop(with_core_soon(|core| {
             // The list may have changed since it was drawn.
             let devices = core.controller.model.devices.entries();
@@ -1318,15 +1336,38 @@ fn tap(page: u32, code: u32) -> Option<u32> {
     go.map(Page::number)
 }
 
-fn save_lists(ui: &Ui) {
-    if forgets() {
-        return;
+/// Both sides agree on it when they connect, so a connection that is there keeps what it has.
+fn set_joint(on: bool) {
+    rate::set_joint(on);
+    with_core_soon(|core| {
+        if matches!(
+            core.controller.model.connection,
+            ConnectionState::Disconnected | ConnectionState::Failed
+        ) {
+            core.source.sbc_policy = rate::policy();
+        }
+    });
+}
+
+fn hang_up(core: &mut Core) -> bool {
+    if core.playback.starting() {
+        playback::lost(core);
     }
-    if !replace(LISTS, LISTS_NEW, |fd| {
+    core.controller.disconnect().is_ok()
+}
+
+/// False if the band could not write the file.
+fn save_lists(ui: &Ui) -> bool {
+    if forgets() {
+        return true;
+    }
+    let saved = replace(LISTS, LISTS_NEW, |fd| {
         ui.playlists.save(|bytes| write_all(fd, bytes))
-    }) {
+    });
+    if !saved {
         runtime().last_error.store(ERRNO_EIO, Ordering::Release);
     }
+    saved
 }
 
 /// Orders, quality, list, song and place survive a restart of the band.

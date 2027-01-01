@@ -247,9 +247,11 @@ impl Session {
 
     /// The next play order for one list, whether it plays now or not.
     pub fn next_order(&mut self, list: Source) {
-        if let Some(order) = self.orders.get_mut(usize::from(list.number())) {
-            *order = order.next();
-        }
+        self.set_order(list, self.orders[usize::from(list.number())].next());
+    }
+
+    pub fn set_order(&mut self, list: Source, order: Order) {
+        self.orders[usize::from(list.number())] = order;
         self.follow_order();
     }
 

@@ -3,7 +3,8 @@
 
 Nearly every scenario was a fault once. The random sessions check every step against a simple model of what the wearer saw and did: no
 other song may be deleted, added or played than the one on the page, and playlists have to survive packs that are
-built anew, songs from the phone, songs that the phone deletes, restarts, and power cuts before any change on the flash.
+built anew, songs from the phone, songs that the phone deletes, playlists and settings that it changes, restarts, and
+power cuts before any change on the flash.
 
 usage: band10_player_lists.py [RANDOM SESSIONS]   default 48; environment as for band10_player_bench.py
        band10_player_lists.py --seed N            one session with everything that happened in it
@@ -558,6 +559,64 @@ class Keeper(Lists, Random):
         self.ask_until_gone(marks, lambda: self.all_gone(marks))
         return [t for t, _, _ in some]
 
+    def phone_changes_a_list(self, r):
+        """It knows the songs by their keys, and says what it wants to have."""
+        names = {k: t for t, _, _, k in self.all_songs()}
+        number, how = r.randrange(4), r.choice((self.PUT_IN, self.PUT_IN, self.TAKE_OUT, self.MOVE))
+        a = self.ask(5, number, 0, bytes(2))
+        if self.refusal(a):
+            return 'refused', self.refusal(a)
+        keys = self.playlist(number, a)
+        known = [k for k in keys if k in names]
+        some = r.sample(sorted(names), min(len(names), r.choice((1, 1, 2, 5))))
+        to, old = 0, self.lists[number]
+        new = list(old)
+        if how == self.MOVE:
+            if not known:
+                return 'nothing to move'
+            some, to = [r.choice(known)], r.randrange(len(keys) + 1)
+            want = [k for k in keys if k != some[0]]
+            want.insert(to, some[0])
+            # in the model it comes behind the one that it follows now
+            before = [names[k] for k in want[:want.index(some[0])] if names.get(k) in old]
+            title = names[some[0]]
+            if title in new:
+                new.remove(title)
+                new.insert(new.index(before[-1]) + 1 if before else 0, title)
+        elif how == self.PUT_IN:
+            want = keys + [k for k in some if k not in keys]
+            new += [t for t in map(names.get, some) if t not in new]
+        else:
+            want = [k for k in keys if k not in some]
+            new = [t for t in new if t not in map(names.get, some)]
+        self.doing = 'list', number, new
+        a = self.phone_edits(number, how, some, to)
+        self.doing = None
+        if self.refusal(a):
+            return 'refused', self.refusal(a)
+        self.lists[number] = new
+        self.assertEqual(self.playlist(number, a), want, 'the phone sees another list than it asked for')
+        return number, how, [names[k] for k in some], to
+
+    def phone_changes_a_setting(self, r):
+        what, which, value = r.choice((
+            (self.QUALITY, 0, r.choice((31, 39, 53))), (self.JOINT, 0, r.randrange(2)),
+            (self.ORDER, r.randrange(5), r.randrange(4)), (self.VOLUME, 0, r.randrange(128)),
+            (self.SLEEP, 0, r.choice((0, 15, 90)))
+        ))
+        a = self.ask(0x20, what, which, struct.pack('<I', value))
+        if self.refusal(a):
+            return 'refused', self.refusal(a)
+        now = self.phone_sees(a)
+        have = [None, None, now.quality, now.joint, None, now.orders[which], now.sleep][what]
+        what == self.VOLUME or self.assertEqual(have, value)
+        return what, which, value
+
+    def phone_has_a_wish(self, r):
+        what = r.choice((self.SEARCH, self.STOP_SEARCH, self.CONNECT, self.CONNECT, self.DISCONNECT))
+        self.ask(0x22, what, 0, AIRPODS)
+        return what
+
     def ask_to_delete(self, marks):
         self.expect = None
         return super().ask_to_delete(marks)
@@ -708,7 +767,8 @@ class Keeper(Lists, Random):
         self.go(PLAYER)
         kinds = dict(
             phone=9, flash=3, tap=30, delete=9, add=12, remove=6, row=12, page=6, button=6, hide=6, leave=2,
-            hold=8, packs=5, arrive=4, cut=4, restart=2, read=1, refuse=1, off=2, check=3
+            hold=8, packs=5, arrive=4, cut=4, restart=2, read=1, refuse=1, off=2, check=3, edit=8, set=5,
+            wish=3
         )
         for k in os.environ.get('WITHOUT', '').split(','):
             kinds.pop(k, None)
@@ -744,7 +804,12 @@ class Keeper(Lists, Random):
         h = self.h = self.reply_of(Headphones(paired=True))
         self.found = [(AIRPODS, h)]
         self.start_app()
-        if doing:  # the old playlist or the new one, both are fine
+        if doing and doing[0] == 'list':
+            _, number, new = doing
+            here = lambda l: [t for t in l if t in self.on_band() and t not in self.unsure]
+            if here(self.shown_list(self.NAMES[number])) == here(new):
+                self.lists[number] = new
+        elif doing:  # the old playlist or the new one, both are fine
             kind, number, title = doing
             have = title in self.shown_list(self.NAMES[number])
             l = self.lists[number]
@@ -784,6 +849,12 @@ class Keeper(Lists, Random):
             return seen
         elif what == 'phone':
             return self.phone_deletes(r)
+        elif what == 'edit':
+            return self.phone_changes_a_list(r)
+        elif what == 'set':
+            return self.phone_changes_a_setting(r)
+        elif what == 'wish':
+            return self.phone_has_a_wish(r)
         elif what == 'flash':
             self.slow = r.choice((0, 0, 15, 60))
             return self.slow

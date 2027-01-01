@@ -1,6 +1,6 @@
 //! Metadata for the reconnect button. All file I/O runs on the module/page owner.
 
-use super::files::{HEADPHONES, HEADPHONES_NEW, read_all, read_back, replace, write_all};
+use super::files::{self, HEADPHONES, HEADPHONES_NEW, read_all, read_back, replace, write_all};
 use canopus_abi::ContextV1;
 use canopus_bluetooth_audio_core::{Peer, peer};
 use core::{
@@ -48,6 +48,13 @@ pub fn load() -> Option<Peer> {
         unsafe { SAVED = Some(bytes) };
     }
     found
+}
+
+/// Nobody is remembered any more, also after the next restart.
+pub fn clear() {
+    unsafe { SAVED = None };
+    files::delete(HEADPHONES);
+    files::delete(HEADPHONES_NEW);
 }
 
 pub fn flush(remembered: Option<Peer>) -> bool {

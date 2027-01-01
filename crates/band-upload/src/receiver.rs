@@ -16,6 +16,7 @@
 //! 4. The size goes into the record: four bytes, written in one go. Now the song is
 //!    there.
 
+use crate::remote::{self, Remote};
 use crate::wire::{
     self, BLOCK, Checksum, Entry, Marks, Outcome, PIECE, Plan, RECORD, Request, Status,
 };
@@ -51,7 +52,7 @@ const LOOK_EVERY: u32 = 1 << 20;
 
 /// Everything the receiver needs from the band. Names are files in the player's own
 /// folder. Errors are the band's error numbers.
-pub trait Band {
+pub trait Band: Remote {
     type File;
 
     /// Opens an empty file, in place of an old one with this name.
@@ -206,6 +207,19 @@ impl<F> Receiver<F> {
                 self.pace = told;
                 return;
             }
+            Request::Settings
+            | Request::Headphones
+            | Request::Playlist { .. }
+            | Request::Change(_)
+            | Request::Edit { .. }
+            | Request::Wish(_) => {
+                // The same goes for the pace in these.
+                let pace = band.pace();
+                if let Some(answer) = remote::answer(band, message, &request, pace) {
+                    band.say(answer.as_bytes());
+                }
+                return;
+            }
         };
         self.answer(band, message, outcome);
     }
@@ -249,6 +263,7 @@ impl<F> Receiver<F> {
         band.each_song(&mut |_, _, _| songs += 1);
         let greeting = wire::Greeting {
             version: wire::VERSION,
+            extras: wire::EXTRAS,
             songs,
             free: kib(band.free()?),
             player: band.version(),

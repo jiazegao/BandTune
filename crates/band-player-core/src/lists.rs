@@ -121,6 +121,28 @@ impl Playlists {
         true
     }
 
+    /// The song comes to this place, counted from 0, or to the end, and the others make room.
+    /// False if that changes nothing.
+    pub fn place(&mut self, list: u8, key: u64, to: u16) -> bool {
+        let Some(at) = self.keys(list).iter().position(|other| *other == key) else {
+            return false;
+        };
+        let Some(list) = self.lists.get_mut(usize::from(list)) else {
+            return false;
+        };
+        let to = usize::from(to.min(list.count.saturating_sub(1)));
+        let (first, last) = (at.min(to), at.max(to));
+        let Some(between) = list.keys.get_mut(first..=last) else {
+            return false;
+        };
+        if to < at {
+            between.rotate_right(1);
+        } else {
+            between.rotate_left(1);
+        }
+        to != at
+    }
+
     /// Writes the file in pieces of at most 256 bytes. False as soon as
     /// `write` fails.
     ///

@@ -56,6 +56,7 @@ interface ui {
         disabled: func() -> element;
         child: func(child: element) -> element;
         on: func(event: event, id: string) -> element;
+        grid-template-columns: func(columns: string) -> element;
         gap: func(spacing: u32) -> element;
         max-width: func(width: u32) -> element;
         min-width: func(width: u32) -> element;

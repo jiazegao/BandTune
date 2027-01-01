@@ -103,6 +103,84 @@ fn explicit_pair_again_waits_for_removal_before_fresh_pair() {
     assert_eq!(&c.platform().calls[..3], &[3, 4, 5]);
 }
 
+fn peer(last_byte: u8) -> Peer {
+    Peer {
+        address: Address::new([1, 2, 3, 4, 5, last_byte]),
+        ..Peer::default()
+    }
+}
+
+#[test]
+fn any_paired_headphones_can_be_called() {
+    let mut c = Controller::new(Fake {
+        bonded: true,
+        ..Default::default()
+    });
+    c.model.remembered = Some(peer(6));
+    c.call(peer(7)).unwrap();
+    assert_eq!(c.model.connection, ConnectionState::Connecting);
+    // While these are called or connected, nobody else is.
+    c.call(peer(6)).unwrap();
+    assert_eq!(c.model.selected, Some(peer(7)));
+    c.connected(peer(7).address);
+    c.stream_ready();
+    c.call(peer(6)).unwrap();
+    assert_eq!(c.model.connected.unwrap().address, peer(7).address);
+    // From now on Play calls these.
+    assert_eq!(c.model.remembered.unwrap().address, peer(7).address);
+    assert_eq!(&c.platform().calls[..c.platform().len], &[3, 5]);
+}
+
+#[test]
+fn forgotten_headphones_are_not_called_again() {
+    let new = || {
+        let mut c = Controller::new(Fake {
+            bonded: true,
+            ..Default::default()
+        });
+        c.model.remembered = Some(peer(6));
+        c
+    };
+    // Nobody has called them since the start: the next ones take their place, if there are any.
+    for next in [Some(peer(7)), None] {
+        let mut c = new();
+        assert!(c.forget(peer(6).address, next));
+        assert_eq!(c.model.remembered, next);
+        c.reconnect().unwrap();
+        assert_eq!(c.model.selected, next);
+    }
+    // Others are not touched.
+    let mut c = new();
+    assert!(c.forget(peer(9).address, None));
+    assert_eq!(c.model.remembered, Some(peer(6)));
+    // Not while they are being called, connected or hanging up.
+    c.reconnect().unwrap();
+    assert!(!c.forget(peer(6).address, None));
+    c.connected(peer(6).address);
+    assert!(!c.forget(peer(6).address, None));
+    c.stream_ready();
+    c.disconnect().unwrap();
+    assert!(!c.forget(peer(6).address, None));
+    // Others can go even then.
+    assert!(c.forget(peer(8).address, None));
+    assert_eq!(c.model.remembered.unwrap().address, peer(6).address);
+    c.disconnected(peer(6).address);
+    assert!(c.forget(peer(6).address, None));
+    assert_eq!(c.model.remembered, None);
+
+    // After a call that came to nothing there is nobody left to pair again with.
+    let mut c = new();
+    c.reconnect().unwrap();
+    c.disconnected(peer(6).address);
+    assert_eq!(c.model.connection, ConnectionState::Failed);
+    assert!(c.forget(peer(6).address, None));
+    assert_eq!(c.model.connection, ConnectionState::Disconnected);
+    let calls = c.platform().len;
+    c.pair_again().unwrap();
+    c.reconnect().unwrap();
+    assert_eq!(c.platform().len, calls);
+}
+
 #[test]
 fn retained_bond_reconnects_without_discovery_removal_or_pairing() {
     let mut c = Controller::new(Fake {

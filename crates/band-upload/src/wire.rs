@@ -8,11 +8,17 @@
 //! |---|---|---|---|---|---|
 //! | Hello | `01` | number | version | 0 | |
 //! | List | `02` | number | u16: first song | | |
+//! | Settings | `03` | number | 0 | 0 | |
+//! | Headphones | `04` | number | 0 | 0 | |
+//! | Playlist | `05` | number | list | 0 | u16: first song |
 //! | Begin | `10` | number | again | 0 | u32 checksum, u32 size of the cover, u32 size of the music, u32 checksum of the record |
 //! | Data | `11` | tag | 0 | 0 | u32: which piece, then its [`PIECE`] bytes (the last one: fewer) |
 //! | Finish | `12` | number | 0 | 0 | u32 checksum |
 //! | Cancel | `13` | number | 0 | 0 | u32 checksum |
 //! | Delete | `14` | number | how many | 0 | the u32 mark of each song, at most [`MOST_MARKS`] |
+//! | Change | `20` | number | which setting | of which list | u32: the new value, see [`Change`] |
+//! | Edit | `21` | number | list | 0: take out, 1: add, 2: move | u16: where to, then the u64 key of each song, at most [`MOST_KEYS`] |
+//! | Wish | `22` | number | which, see [`Wish`] | 0 | 6 bytes: the address of the headphones |
 //!
 //! | From the band | byte 0 | 1 | 2 | 3 | then |
 //! |---|---|---|---|---|---|
@@ -23,11 +29,16 @@
 //! Data is only acknowledged, never answered. All other requests get one answer.
 //! Asking again is always harmless, so the phone repeats what got no answer.
 //!
-//! - Hello: u8 version, u8 zero, u16 songs, u32 free KiB for songs, text: version of the player
+//! - Hello: u8 version, u8 [`EXTRAS`], u16 songs, u32 free KiB for songs, text: version of the player
 //! - List: u16 songs in all, u16 first one here, u8 how many, then for each: u32 mark,
 //!   u32 milliseconds, u32 bytes, u8 origin (1: sent directly, 0: from a song pack),
 //!   text: title, text: artist
 //! - Begin, Finish, Cancel, Delete: u32 value (see [`Outcome::value`]), u32 free KiB for songs
+//! - Settings, Change: how the player is set now, see [`Settings`]
+//! - Headphones, Wish: see [`Link`], then u8 how many, then for each: 6 bytes address, u8 what they
+//!   are (1: paired, 2: the last ones, 4: in use), i8 signal in dBm, text: name
+//! - Playlist, Edit: u8 list, u16 songs in it, u16 first one here, u8 how many, then the u64 key of each
+//! - any of these six that failed: as Begin
 //!
 //! A text is one byte with its length, then that many bytes of UTF-8.
 //!
@@ -46,12 +57,19 @@
 //! with List. Two copies of a song have different marks, and a song never gets the mark
 //! of another one, so a mark that no song has any more counts as done.
 //!
+//! **A key** names a song in a playlist, see [`key`]. Two copies of a song have the same one, and it
+//! stays the same when a song pack is built anew. The phone works it out from what List says. A
+//! playlist can hold songs that are not on the band at the moment.
+//!
 //! **Pace** is how many Data messages may be under way. The band lowers it while
 //! music plays.
 
 /// The name of the player's module, which is its address.
 pub const MODULE: &str = "bandtune";
 pub const VERSION: u8 = 1;
+/// What else a player understands. 0, as before version 1.1: songs only. 1: its settings,
+/// playlists and headphones, too.
+pub const EXTRAS: u8 = 1;
 /// The longest message that CanopusConnect carries.
 pub const MESSAGE: usize = 480;
 /// Bytes of the song in one Data message.
@@ -65,14 +83,42 @@ pub const LARGEST_MUSIC: u32 = 512 << 20;
 pub const LARGEST_COVER: u32 = 1 << 20;
 /// Songs in one Delete message.
 pub const MOST_MARKS: usize = (MESSAGE - 4) / 4;
+/// Songs in one Edit message. An answer about a playlist holds no more either.
+pub const MOST_KEYS: usize = (MESSAGE - 10) / 8;
+
+/// The playlists. The first one is for the songs that the listener likes.
+pub const PLAYLISTS: usize = 4;
+/// So many songs fit into one of them.
+pub const LISTED: u16 = 256;
+/// What can be chosen as quality (the largest SBC bitpool), as music that the headphones get in
+/// advance (in milliseconds), and for the sleep timer (in minutes; 0: off).
+pub const QUALITIES: [u8; 3] = [31, 39, 53];
+pub const RESERVES: [u16; 3] = [0, 500, 1_000];
+pub const SLEEPS: [u8; 5] = [0, 15, 30, 60, 90];
+/// In order, repeat all, repeat one, shuffle.
+pub const ORDERS: u8 = 4;
+/// The highest volume that headphones know.
+pub const LOUDEST: u8 = 127;
+
+/// A volume as both sides show it.
+pub const fn percent(volume: u8) -> u8 {
+    let volume = if volume < LOUDEST { volume } else { LOUDEST };
+    (volume as u32 * 100).div_ceil(LOUDEST as u32) as u8
+}
 
 const HELLO: u8 = 0x01;
 const LIST: u8 = 0x02;
+const SETTINGS: u8 = 0x03;
+const HEADPHONES: u8 = 0x04;
+const PLAYLIST: u8 = 0x05;
 const BEGIN: u8 = 0x10;
 const DATA: u8 = 0x11;
 const FINISH: u8 = 0x12;
 const CANCEL: u8 = 0x13;
 const DELETE: u8 = 0x14;
+const CHANGE: u8 = 0x20;
+const EDIT: u8 = 0x21;
+const WISH: u8 = 0x22;
 const ANSWER: u8 = 0x80;
 const PACE: u8 = 0xC0;
 const TROUBLE: u8 = 0xC1;
@@ -100,6 +146,8 @@ pub enum Status {
     ListUnreadable = 8,
     /// The player could not play this song.
     NotPlayable = 9,
+    /// Not possible at the moment; the value is a [`Trouble`].
+    NotNow = 10,
 }
 
 impl Status {
@@ -115,6 +163,7 @@ impl Status {
             7 => Self::TooMany,
             8 => Self::ListUnreadable,
             9 => Self::NotPlayable,
+            10 => Self::NotNow,
             _ => return None,
         })
     }
@@ -186,6 +235,79 @@ pub enum Request<'a> {
     Delete {
         marks: Marks<'a>,
     },
+    Settings,
+    Headphones,
+    Playlist {
+        list: u8,
+        from: u16,
+    },
+    Change(Change),
+    Edit {
+        list: u8,
+        edit: Edit<'a>,
+    },
+    Wish(Wish),
+}
+
+/// The new value of one setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Of the headphones, up to [`LOUDEST`].
+    Volume(u8),
+    /// One of [`QUALITIES`].
+    Quality(u8),
+    /// Takes effect with the next connection.
+    Joint(bool),
+    /// One of [`RESERVES`].
+    Reserve(u16),
+    /// The play order of a list, less than [`ORDERS`]. List 0 is the library, and the playlists
+    /// come after it.
+    Order { list: u8, order: u8 },
+    /// One of [`SLEEPS`]. The timer starts now.
+    Sleep(u8),
+}
+
+/// A change of a playlist. Asking again changes nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit<'a> {
+    Remove(Keys<'a>),
+    /// Puts songs at the end, in this order. Those that are in the list already stay where they
+    /// are.
+    Add(Keys<'a>),
+    /// The song comes to this place, counted from 0, and the others make room.
+    Move {
+        key: u64,
+        to: u16,
+    },
+}
+
+/// The songs that a message about a playlist names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keys<'a>(&'a [u8]);
+
+impl<'a> Keys<'a> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = u64> + Clone + use<'a> {
+        let (keys, _) = self.0.as_chunks();
+        keys.iter().map(|key| u64::from_le_bytes(*key))
+    }
+}
+
+pub type Address = [u8; 6];
+
+/// What the player is to do with headphones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wish {
+    Search,
+    StopSearch,
+    /// Calls these. If the band is not paired with them yet, it pairs first. Nothing happens
+    /// while others are connected.
+    Connect(Address),
+    /// Also ends a call.
+    Disconnect,
+    /// Calls those of the last attempt, and pairs with them anew.
+    PairAgain,
+    /// The band is not paired with them any more. Not while they are in use.
+    Forget(Address),
 }
 
 /// The songs that a Delete message is about.
@@ -210,6 +332,8 @@ pub struct Outcome {
     ///   has to let go of one that plays, and it deletes for a moment at a time, so that the
     ///   band is not busy with it for seconds. So ask again soon, for the same songs;
     /// - [`Status::Storage`]: the band's error number;
+    /// - [`Status::NotNow`]: see [`Trouble::value`];
+    /// - [`Status::Full`] after Edit: how many songs the list holds now;
     /// - otherwise 0.
     pub value: u32,
 }
@@ -220,9 +344,147 @@ impl Outcome {
     }
 }
 
+/// What is wrong on the band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trouble {
+    #[default]
+    None,
+    /// The headphones did not answer.
+    NoAnswer,
+    /// The headphones cannot play what this player sends.
+    Unfit,
+    /// Bluetooth is busy. It may work a moment later.
+    Busy,
+    /// Another player uses the band's Bluetooth until the band restarts.
+    OtherPlayer,
+    /// The song cannot be read.
+    Song,
+    /// This needs headphones that are connected, and that let others set their volume.
+    NoHeadphones,
+    /// The player is deleting everything.
+    Leaving,
+    /// The player's own error number, which is negative.
+    Code(i32),
+}
+
+impl Trouble {
+    pub const fn value(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::NoAnswer => 1,
+            Self::Unfit => 2,
+            Self::Busy => 3,
+            Self::OtherPlayer => 4,
+            Self::Song => 5,
+            Self::NoHeadphones => 6,
+            Self::Leaving => 7,
+            Self::Code(code) => code.cast_unsigned(),
+        }
+    }
+
+    pub const fn from_value(value: u32) -> Self {
+        match value {
+            0 => Self::None,
+            1 => Self::NoAnswer,
+            2 => Self::Unfit,
+            3 => Self::Busy,
+            4 => Self::OtherPlayer,
+            5 => Self::Song,
+            6 => Self::NoHeadphones,
+            7 => Self::Leaving,
+            code => Self::Code(code.cast_signed()),
+        }
+    }
+}
+
+impl From<Trouble> for Outcome {
+    fn from(trouble: Trouble) -> Self {
+        Self::new(Status::NotNow, trouble.value())
+    }
+}
+
+/// Where the player is with its headphones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Connection {
+    #[default]
+    Away = 0,
+    Connecting = 1,
+    Connected = 2,
+    /// The last call came to nothing.
+    Failed = 3,
+    /// Bluetooth is switched off on the band.
+    Off = 4,
+}
+
+/// Three bytes: the connection, 1 while the player searches, and a zero. Then the trouble as u32.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    pub connection: Connection,
+    pub searching: bool,
+    pub trouble: Trouble,
+}
+
+/// How the player is set, in this order: u8 volume (255: not known), u8 quality, u8 joint
+/// stereo, u16 reserve, u8 minutes until the music ends (0: never), u8 order of the library and of
+/// each playlist, u8 quality and u8 joint stereo that the headphones agreed to (0 and 0: none are
+/// connected), u8 list that plays (0: the library), u8 1 while it plays, u64 key of the song (0:
+/// none), u8 edition, and the [`Link`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub volume: Option<u8>,
+    pub quality: u8,
+    pub joint: bool,
+    pub reserve: u16,
+    /// Minutes that are left. 0: the timer is off.
+    pub sleep: u8,
+    pub orders: [u8; 1 + PLAYLISTS],
+    pub agreed: Option<(u8, bool)>,
+    pub queue: u8,
+    pub plays: bool,
+    pub song: u64,
+    /// Another number whenever songs or playlists have changed on the band.
+    pub edition: u8,
+    pub link: Link,
+}
+
+/// Headphones that the band is paired with, or that a search has found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Headset<'a> {
+    pub address: Address,
+    pub paired: bool,
+    /// Play calls these.
+    pub last: bool,
+    /// They are connected, or being called.
+    pub active: bool,
+    /// In dBm, if a search has found them. 0: not known.
+    pub signal: i8,
+    pub name: &'a str,
+}
+
+/// The headphones, those that matter most first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Headsets<'a> {
+    pub link: Link,
+    pub count: u8,
+    rest: &'a [u8],
+}
+
+/// A part of a playlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed<'a> {
+    pub list: u8,
+    /// Songs in the whole list, those included that are not on the band.
+    pub songs: u16,
+    pub first: u16,
+    pub keys: Keys<'a>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Greeting<'a> {
     pub version: u8,
+    /// See [`EXTRAS`].
+    pub extras: u8,
     pub songs: u16,
     /// What songs may still take, in KiB.
     pub free: u32,
@@ -254,7 +516,7 @@ pub struct Entries<'a> {
 pub enum Answer<'a> {
     Hello(Greeting<'a>),
     List(Entries<'a>),
-    /// To Begin, Finish and Cancel, and to anything but Delete that failed.
+    /// To Begin, Finish and Cancel, and to a Hello or List that failed.
     Transfer {
         outcome: Outcome,
         free: u32,
@@ -263,6 +525,14 @@ pub enum Answer<'a> {
         outcome: Outcome,
         free: u32,
     },
+    /// To Settings and Change.
+    Settings(Settings),
+    /// To Headphones and Wish.
+    Headphones(Headsets<'a>),
+    /// To Playlist and Edit.
+    Playlist(Listed<'a>),
+    /// To one of these six that failed.
+    Refused(Outcome),
 }
 
 /// What comes from the band.
@@ -341,6 +611,7 @@ fn shorten(text: &str, most: usize) -> &str {
     &text[..len]
 }
 
+#[derive(Clone)]
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -360,6 +631,56 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> Option<u32> {
         self.take().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take().map(u64::from_le_bytes)
+    }
+
+    /// So many keys, all of them.
+    fn keys(&mut self, count: u8) -> Option<Keys<'a>> {
+        let (keys, rest) = self.0.split_at_checked(usize::from(count) * 8)?;
+        self.0 = rest;
+        Some(Keys(keys))
+    }
+
+    fn link(&mut self) -> Option<Link> {
+        let [connection, searching, _] = self.take()?;
+        let connection = match connection {
+            0 => Connection::Away,
+            1 => Connection::Connecting,
+            2 => Connection::Connected,
+            3 => Connection::Failed,
+            4 => Connection::Off,
+            _ => return None,
+        };
+        Some(Link {
+            connection,
+            searching: searching != 0,
+            trouble: Trouble::from_value(self.u32()?),
+        })
+    }
+
+    fn settings(&mut self) -> Option<Settings> {
+        let volume = self.u8()?;
+        let [quality, joint] = self.take()?;
+        let reserve = self.u16()?;
+        let (sleep, orders) = (self.u8()?, self.take()?);
+        let [agreed, agreed_joint, queue, plays] = self.take()?;
+        Some(Settings {
+            volume: (volume <= LOUDEST).then_some(volume),
+            quality,
+            joint: joint != 0,
+            reserve,
+            sleep,
+            orders,
+            agreed: (agreed != 0).then_some((agreed, agreed_joint != 0)),
+            queue,
+            plays: plays != 0,
+            song: self.u64()?,
+            edition: self.u8()?,
+            link: self.link()?,
+        })
     }
 
     fn text(&mut self) -> Option<&'a str> {
@@ -396,7 +717,66 @@ pub fn request(number: u8, request: &Request) -> Message {
         Request::Finish { sum } => Message::new([FINISH, number, 0, 0]).with_u32(sum),
         Request::Cancel { sum } => Message::new([CANCEL, number, 0, 0]).with_u32(sum),
         Request::Delete { marks } => delete(number, marks.iter()),
+        Request::Settings => Message::new([SETTINGS, number, 0, 0]),
+        Request::Headphones => Message::new([HEADPHONES, number, 0, 0]),
+        Request::Playlist { list, from } => {
+            Message::new([PLAYLIST, number, list, 0]).with(&from.to_le_bytes())
+        }
+        Request::Change(change) => {
+            let (what, list, value) = match change {
+                Change::Volume(volume) => (1, 0, volume.into()),
+                Change::Quality(quality) => (2, 0, quality.into()),
+                Change::Joint(on) => (3, 0, on.into()),
+                Change::Reserve(reserve) => (4, 0, reserve.into()),
+                Change::Order { list, order } => (5, list, order.into()),
+                Change::Sleep(minutes) => (6, 0, minutes.into()),
+            };
+            Message::new([CHANGE, number, what, list]).with_u32(value)
+        }
+        Request::Edit { list, edit } => match edit {
+            Edit::Remove(keys) => edit_list(number, list, false, keys.iter()),
+            Edit::Add(keys) => edit_list(number, list, true, keys.iter()),
+            Edit::Move { key, to } => Message::new([EDIT, number, list, 2])
+                .with(&to.to_le_bytes())
+                .with(&key.to_le_bytes()),
+        },
+        Request::Wish(wish) => {
+            let (what, address) = match wish {
+                Wish::Search => (1, [0; 6]),
+                Wish::StopSearch => (2, [0; 6]),
+                Wish::Connect(address) => (3, address),
+                Wish::Disconnect => (4, [0; 6]),
+                Wish::PairAgain => (5, [0; 6]),
+                Wish::Forget(address) => (6, address),
+            };
+            Message::new([WISH, number, what, 0]).with(&address)
+        }
     }
+}
+
+/// Adds these songs to a playlist or takes them out, at most [`MOST_KEYS`]; the rest is left out.
+pub fn edit_list(number: u8, list: u8, add: bool, keys: impl Iterator<Item = u64>) -> Message {
+    let message = Message::new([EDIT, number, list, u8::from(add)]).with(&[0; 2]);
+    keys.take(MOST_KEYS)
+        .fold(message, |message, key| message.with(&key.to_le_bytes()))
+}
+
+/// What names a song in the playlists, as `band_player_core::lists::key` has it from the song's
+/// record: FNV-1a over the size, the length and the two names, each of them in 96 bytes.
+pub fn key(entry: &Entry) -> u64 {
+    const NAME: usize = 96;
+    let names = [entry.title, entry.artist].into_iter().flat_map(|name| {
+        let name = shorten(name, NAME).as_bytes();
+        name.iter()
+            .copied()
+            .chain(core::iter::repeat_n(0, NAME - name.len()))
+    });
+    let numbers = [entry.bytes, entry.length_ms].into_iter();
+    let bytes = numbers.flat_map(u32::to_le_bytes).chain(names);
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    hash.max(1)
 }
 
 /// What names a song for Delete: the CRC-32 of its record as it is on the band, which holds
@@ -439,9 +819,10 @@ pub fn read_news(message: &[u8]) -> Option<News<'_>> {
             });
         }
         _ if kind == HELLO | ANSWER && status == Status::Done => {
-            let [version, _] = reader.take()?;
+            let [version, extras] = reader.take()?;
             Answer::Hello(Greeting {
                 version,
+                extras,
                 songs: reader.u16()?,
                 free: reader.u32()?,
                 player: reader.text()?,
@@ -467,7 +848,33 @@ pub fn read_news(message: &[u8]) -> Option<News<'_>> {
             outcome: Outcome::new(status, reader.u32()?),
             free: reader.u32()?,
         },
-        _ => return None,
+        _ if ![SETTINGS, HEADPHONES, PLAYLIST, CHANGE, EDIT, WISH].contains(&(kind ^ ANSWER)) => {
+            return None;
+        }
+        _ if status != Status::Done => Answer::Refused(Outcome::new(status, reader.u32()?)),
+        _ if [SETTINGS, CHANGE].contains(&(kind ^ ANSWER)) => Answer::Settings(reader.settings()?),
+        _ if [PLAYLIST, EDIT].contains(&(kind ^ ANSWER)) => {
+            let (list, songs, first) = (reader.u8()?, reader.u16()?, reader.u16()?);
+            let count = reader.u8()?;
+            Answer::Playlist(Listed {
+                list,
+                songs,
+                first,
+                keys: reader.keys(count)?,
+            })
+        }
+        _ => {
+            let (link, count) = (reader.link()?, reader.u8()?);
+            let headsets = Headsets {
+                link,
+                count,
+                rest: reader.0,
+            };
+            if headsets.iter().count() != usize::from(count) {
+                return None;
+            }
+            Answer::Headphones(headsets)
+        }
     };
     Some(News::Answer {
         number,
@@ -487,6 +894,24 @@ impl<'a> Entries<'a> {
                 own: reader.u8()? == 1,
                 title: reader.text()?,
                 artist: reader.text()?,
+            })
+        })
+    }
+}
+
+impl<'a> Headsets<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = Headset<'a>> + use<'a> {
+        let mut reader = Reader(self.rest);
+        (0..self.count).map_while(move |_| {
+            let address = reader.take()?;
+            let [what, signal] = reader.take()?;
+            Some(Headset {
+                address,
+                paired: what & 1 != 0,
+                last: what & 2 != 0,
+                active: what & 4 != 0,
+                signal: signal.cast_signed(),
+                name: reader.text()?,
             })
         })
     }
@@ -521,9 +946,68 @@ pub fn read_request(message: &[u8]) -> Option<(u8, Request<'_>)> {
         DELETE => Request::Delete {
             marks: Marks(reader.0.get(..usize::from(low) * 4)?),
         },
+        SETTINGS => Request::Settings,
+        HEADPHONES => Request::Headphones,
+        PLAYLIST if usize::from(low) < PLAYLISTS => Request::Playlist {
+            list: low,
+            from: reader.u16()?,
+        },
+        CHANGE => Request::Change(read_change(low, high, reader.u32()?)?),
+        EDIT if usize::from(low) < PLAYLISTS => {
+            let to = reader.u16()?;
+            let edit = match high {
+                0 | 1 => {
+                    let count = (reader.0.len() / 8).min(MOST_KEYS) as u8;
+                    let keys = reader.keys(count)?;
+                    if high == 0 {
+                        Edit::Remove(keys)
+                    } else {
+                        Edit::Add(keys)
+                    }
+                }
+                2 => Edit::Move {
+                    key: reader.u64()?,
+                    to,
+                },
+                _ => return None,
+            };
+            Request::Edit { list: low, edit }
+        }
+        WISH => {
+            let address = reader.take()?;
+            Request::Wish(match low {
+                1 => Wish::Search,
+                2 => Wish::StopSearch,
+                3 => Wish::Connect(address),
+                4 => Wish::Disconnect,
+                5 => Wish::PairAgain,
+                6 => Wish::Forget(address),
+                _ => return None,
+            })
+        }
         _ => return None,
     };
     Some((number, request))
+}
+
+/// None for a value that no player has.
+fn read_change(what: u8, list: u8, value: u32) -> Option<Change> {
+    let small = u8::try_from(value).ok();
+    Some(match what {
+        1 => Change::Volume(small.filter(|volume| *volume <= LOUDEST)?),
+        2 => Change::Quality(small.filter(|quality| QUALITIES.contains(quality))?),
+        3 => Change::Joint(value != 0),
+        4 => {
+            let reserve = u16::try_from(value).ok();
+            Change::Reserve(reserve.filter(|reserve| RESERVES.contains(reserve))?)
+        }
+        5 if usize::from(list) <= PLAYLISTS => Change::Order {
+            list,
+            order: small.filter(|order| *order < ORDERS)?,
+        },
+        6 => Change::Sleep(small.filter(|minutes| SLEEPS.contains(minutes))?),
+        _ => return None,
+    })
 }
 
 /// To Begin, Finish, Cancel and Delete, and to anything that failed. `to` is the request.
@@ -537,7 +1021,7 @@ pub fn answer(to: &[u8], pace: u8, outcome: Outcome, free: u32) -> Message {
 
 pub fn greeting(number: u8, pace: u8, greeting: &Greeting) -> Message {
     Message::new([HELLO | ANSWER, number, Status::Done as u8, pace])
-        .with(&[greeting.version, 0])
+        .with(&[greeting.version, greeting.extras])
         .with(&greeting.songs.to_le_bytes())
         .with_u32(greeting.free)
         .with_text(greeting.player, 32)
@@ -586,6 +1070,89 @@ impl EntriesMessage {
         self.0.bytes[SONGS_AT..COUNT_AT - 2].copy_from_slice(&songs.to_le_bytes());
         self.0
     }
+}
+
+impl Message {
+    fn with_link(self, link: &Link) -> Self {
+        self.with(&[link.connection as u8, u8::from(link.searching), 0])
+            .with_u32(link.trouble.value())
+    }
+}
+
+/// The first bytes of an answer to this request that went well.
+fn done(to: &[u8], pace: u8) -> Message {
+    let kind = to.first().copied().unwrap_or(0) | ANSWER;
+    let number = to.get(1).copied().unwrap_or(0);
+    Message::new([kind, number, Status::Done as u8, pace])
+}
+
+/// To Settings and Change. `to` is the request.
+pub fn settings(to: &[u8], pace: u8, now: &Settings) -> Message {
+    let (agreed, agreed_joint) = now.agreed.unwrap_or_default();
+    done(to, pace)
+        .with(&[now.volume.unwrap_or(u8::MAX), now.quality])
+        .with(&[u8::from(now.joint)])
+        .with(&now.reserve.to_le_bytes())
+        .with(&[now.sleep])
+        .with(&now.orders)
+        .with(&[agreed, u8::from(agreed_joint)])
+        .with(&[now.queue, u8::from(now.plays)])
+        .with(&now.song.to_le_bytes())
+        .with(&[now.edition])
+        .with_link(&now.link)
+}
+
+/// To Headphones and Wish, to be filled with [`HeadsetsMessage::add`]. `to` is the request.
+pub struct HeadsetsMessage(Message);
+
+/// The bytes of a [`Link`], and where the message says how many headphones it holds.
+const LINK: usize = 7;
+const HEADSETS_AT: usize = 4 + LINK;
+
+impl HeadsetsMessage {
+    pub fn new(to: &[u8], pace: u8) -> Self {
+        Self(done(to, pace).with_link(&Link::default()).with(&[0]))
+    }
+
+    /// False: the message is full.
+    pub fn add(&mut self, headset: &Headset) -> bool {
+        // Longer names are rare, and with them everybody still finds room.
+        let name = shorten(headset.name, 30);
+        let what =
+            u8::from(headset.paired) | u8::from(headset.last) << 1 | u8::from(headset.active) << 2;
+        let start = self.0.len;
+        let fits = self.0.add(&headset.address)
+            && self
+                .0
+                .add(&[what, headset.signal.cast_unsigned(), name.len() as u8])
+            && self.0.add(name.as_bytes());
+        if fits {
+            self.0.bytes[HEADSETS_AT] += 1;
+        } else {
+            self.0.len = start;
+        }
+        fits
+    }
+
+    pub fn finish(mut self, link: &Link) -> Message {
+        let end = core::mem::replace(&mut self.0.len, HEADSETS_AT - LINK);
+        self.0 = self.0.with_link(link);
+        self.0.len = end;
+        self.0
+    }
+}
+
+/// To Playlist and Edit: the songs from `first` on, as many as fit. `to` is the request.
+pub fn playlist(to: &[u8], pace: u8, list: u8, keys: &[u64], first: u16) -> Message {
+    let here = keys.get(usize::from(first)..).unwrap_or(&[]);
+    let here = here.get(..MOST_KEYS).unwrap_or(here);
+    let message = done(to, pace)
+        .with(&[list])
+        .with(&(keys.len() as u16).to_le_bytes())
+        .with(&first.to_le_bytes())
+        .with(&[here.len() as u8]);
+    here.iter()
+        .fold(message, |message, key| message.with(&key.to_le_bytes()))
 }
 
 pub fn pace(tag: u8, pace: u8) -> Message {

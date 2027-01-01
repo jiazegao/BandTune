@@ -355,16 +355,20 @@ pub fn adapter_is_on() -> bool {
     flag(FLAG_ADAPTER_ON)
 }
 
-/// The headphones that the band was paired with last, from its own list. The band keeps them
-/// whatever happens to the player, and with them the key: nobody has to pair again. `Err` if it
-/// could not be asked. Not from a callback of the Bluetooth service, which brings the answers.
-pub fn paired_headphones() -> Result<Option<Peer>, ()> {
+/// The band is never paired with more Classic devices than this.
+pub const MOST_PAIRED: usize = 6;
+
+/// The headphones that the band is paired with, from its own list, those of the last pairing
+/// first. The band keeps them whatever happens to the player, and with them the key: nobody has
+/// to pair again. `Err` if it could not be asked. Not from a callback of the Bluetooth service,
+/// which brings the answers.
+pub fn paired_headphones() -> Result<[Option<Peer>; MOST_PAIRED], ()> {
     /// The major class of everything that is made for sound. Phones only say that they have some.
     const AUDIO: u32 = 4;
-    let mut devices = [[0; 6]; 6];
+    let mut devices = [[0; 6]; MOST_PAIRED];
     let count = unsafe { bt_bonded_devices(&mut devices) }.ok_or(())?;
     let phone = unsafe { bt_bound_phone() };
-    Ok(devices[..count].iter().rev().find_map(|address| {
+    let headphones = devices[..count].iter().rev().filter_map(|address| {
         let class_of_device = unsafe { bt_device_class(address) };
         let mut name = [0; DEVICE_NAME_CAPACITY];
         let length = unsafe { bt_device_name(address, &mut name) };
@@ -385,7 +389,12 @@ pub fn paired_headphones() -> Result<Option<Peer>, ()> {
             bond: BondState::Bonded,
             ..Peer::default()
         })
-    }))
+    });
+    let mut out = [None; MOST_PAIRED];
+    for (to, peer) in out.iter_mut().zip(headphones) {
+        *to = Some(peer);
+    }
+    Ok(out)
 }
 
 /// The band is not paired with these headphones any more. Whether it was does not matter.

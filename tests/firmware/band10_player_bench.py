@@ -7,6 +7,7 @@ lies under the text. The graphics layer itself needs the emulator. Songs are gen
 """
 import os, random, struct, subprocess, sys, time, unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -423,8 +424,87 @@ class PlayerMachine(bench.Module):
         )
         return said[0]
 
+    def ask(self, kind, a=0, b=0, rest=b''):
+        """One question with a number of its own; the answer says what it was about."""
+        self.asked_number = getattr(self, 'asked_number', 0) + 1 & 255
+        return self.ask_player(bytes([kind, self.asked_number, a, b]) + rest)
+
+    def refusal(self, answer):
+        """None, or the status and why: 10 and a number of `wire::Trouble` if it is not possible now."""
+        return (answer[2], struct.unpack_from('<i', answer, 4)[0]) if answer[2] else None
+
+    def link(self, answer, at):
+        connection, searching, _, trouble = struct.unpack_from('<3Bi', answer, at)
+        name = ('away', 'connecting', 'connected', 'failed', 'off')[connection]
+        return SimpleNamespace(connection=name, searching=bool(searching), trouble=trouble)
+
+    def phone_sees(self, answer=None):
+        """How the player is set."""
+        a = answer or self.ask(3)
+        self.assertIsNone(self.refusal(a))
+        volume, quality, joint, reserve, sleep, *orders, q, j, queue, plays, song, edition = struct.unpack_from(
+            '<3BHB5B4BQB', a, 4
+        )
+        self.assertEqual(len(a), 35)
+        return SimpleNamespace(
+            volume=None if volume == 255 else volume, quality=quality, joint=bool(joint), reserve=reserve,
+            sleep=sleep, orders=orders, agreed=(q, bool(j)) if q else None, queue=queue, plays=bool(plays),
+            song=song, edition=edition, link=self.link(a, 28)
+        )
+
+    VOLUME, QUALITY, JOINT, KEPT_READY, ORDER, SLEEP = range(1, 7)
+
+    def phone_sets(self, what, value, which=0):
+        return self.phone_sees(self.ask(0x20, what, which, struct.pack('<I', value)))
+
+    def phone_lists(self, answer=None):
+        """The headphones: (name, what they are, signal), and the connection."""
+        a = answer or self.ask(4)
+        self.assertIsNone(self.refusal(a))
+        out, p = [], 12
+        for _ in range(a[11]):
+            what, signal, n = struct.unpack_from('<BbB', a, p + 6)
+            words = [w for bit, w in ((1, 'paired'), (2, 'last'), (4, 'active')) if what & bit]
+            out.append((a[p + 9:p + 9 + n].decode(), ' '.join(words), signal, a[p:p + 6]))
+            p += 9 + n
+        self.assertEqual(p, len(a))
+        return out, self.link(a, 4)
+
+    SEARCH, STOP_SEARCH, CONNECT, DISCONNECT, PAIR_AGAIN, UNPAIR = range(1, 7)
+
+    def phone_wishes(self, what, address=bytes(6)):
+        return self.phone_lists(self.ask(0x22, what, 0, address))
+
+    def keys(self):
+        """What the phone calls the songs in playlists, by their titles."""
+        return {title: key for title, _, _, key in self.all_songs()}
+
+    def playlist(self, number, answer=None):
+        """The keys in a playlist, as the phone reads them: part after part."""
+        out, songs = [], 1
+        while len(out) < songs:
+            a = answer or self.ask(5, number, 0, struct.pack('<H', len(out)))
+            answer = None
+            self.assertIsNone(self.refusal(a))
+            which, songs, first, count = struct.unpack_from('<BHHB', a, 4)
+            self.assertEqual((which, first, len(a)), (number, len(out), 10 + 8 * count))
+            out += struct.unpack_from(f'<{count}Q', a, 10)
+            if not count:
+                break
+        self.assertEqual(len(out), songs)
+        return out
+
+    TAKE_OUT, PUT_IN, MOVE = range(3)
+
+    def phone_edits(self, number, how, keys, to=0):
+        return self.ask(0x21, number, how, struct.pack(f'<H{len(keys)}Q', to, *keys))
+
     def marks(self):
         """The songs on the band as the phone sees them: (title, mark, whether it was sent directly)."""
+        return [song[:3] for song in self.all_songs()]
+
+    def all_songs(self):
+        """The same with the key of each song."""
         out, at = [], 0
         while True:
             a = self.ask_player(struct.pack('<BBH', 2, at & 255, at))
@@ -433,11 +513,15 @@ class PlayerMachine(bench.Module):
             p = 9
             self.assertEqual(first, at)
             for _ in range(count):
-                mark, _, _, own, n = struct.unpack_from('<IIIBB', a, p)
-                title = a[p + 14:p + 14 + n].decode()
+                mark, length, size, own, n = struct.unpack_from('<IIIBB', a, p)
+                title = a[p + 14:p + 14 + n]
                 p += 14 + n
+                artist = a[p + 1:p + 1 + a[p]]
                 p += 1 + a[p]
-                out.append((title, mark, bool(own)))
+                key = 0xCBF29CE484222325
+                for byte in struct.pack('<II', size, length) + title.ljust(96, b'\0') + artist.ljust(96, b'\0'):
+                    key = (key ^ byte) * 0x100000001B3 & (1 << 64) - 1
+                out.append((title.decode(), mark, bool(own), key))
             at += count
             if at >= songs or not count:
                 self.assertEqual((len(out), p), (songs, len(a)))

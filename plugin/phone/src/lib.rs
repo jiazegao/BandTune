@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod cover;
+pub mod desk;
 pub mod mp3;
 pub mod page;
 pub mod picture;

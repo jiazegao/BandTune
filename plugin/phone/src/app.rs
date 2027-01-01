@@ -3,8 +3,13 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use band_upload::wire::{self, Answer, MODULE, MOST_MARKS, News, Outcome, Request, Status};
+use band_upload::wire::{
+    self, Address, Answer, Change, LOUDEST, MODULE, MOST_MARKS, News, Outcome, PLAYLISTS, Request,
+    Settings, Status, Wish,
+};
 
+use crate::desk::{Desk, Edit, Tab};
+use crate::page::{self, click};
 use crate::sender::{Missing, Problem, Step, Ticket, Upload};
 use crate::song::{Song, Unusable};
 
@@ -24,6 +29,8 @@ const LET_GO_MS: u64 = 300;
 const LET_GO_TRIES: u32 = 40;
 /// The pause after a message about deleting that did not get through.
 const PAUSE_MS: u64 = 1_500;
+/// One step of the volume, as on the band.
+const VOLUME_STEP: u8 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -56,6 +63,8 @@ pub enum Token {
     Song(u32, Ticket),
     /// A message about deleting songs, with its number.
     Delete(u8),
+    /// A question about settings, playlists or headphones, with its number.
+    Desk(u8),
 }
 
 /// What is known about the player on the band.
@@ -94,6 +103,8 @@ enum Talk {
 pub struct OnBand {
     /// By this the band knows which song to delete.
     pub mark: u32,
+    /// By this it is in playlists.
+    pub key: u64,
     pub title: String,
     pub artist: String,
     pub length_ms: u32,
@@ -190,6 +201,16 @@ struct Question {
 
 pub struct App {
     pub chinese: bool,
+    tab: Tab,
+    desk: Desk,
+    /// What else than songs the player understands.
+    extras: u8,
+    /// The list that is open: 0 is the library, and the playlists come after it.
+    list: u8,
+    /// Songs are being chosen for it.
+    choosing: bool,
+    /// The person was asked whether these headphones should really be forgotten.
+    unpair: Option<Address>,
     devices: Vec<Device>,
     chosen: Option<String>,
     player: Player,
@@ -236,6 +257,12 @@ impl App {
     pub fn new() -> Self {
         Self {
             chinese: false,
+            tab: Tab::Songs,
+            desk: Desk::default(),
+            extras: 0,
+            list: 1,
+            choosing: false,
+            unpair: None,
             devices: Vec::new(),
             chosen: None,
             player: Player::Looking,
@@ -323,6 +350,31 @@ impl App {
         &self.items
     }
 
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub fn desk(&self) -> &Desk {
+        &self.desk
+    }
+
+    /// Whether the player lets the phone see and change more than its songs.
+    pub fn has_extras(&self) -> bool {
+        self.extras >= 1
+    }
+
+    pub fn open_list(&self) -> u8 {
+        self.list
+    }
+
+    pub fn choosing(&self) -> bool {
+        self.choosing
+    }
+
+    pub fn unpairing(&self) -> Option<Address> {
+        self.unpair
+    }
+
     pub fn progress(&self) -> Option<(u32, Progress)> {
         let running = self.running.as_ref()?;
         let (have, all) = running.upload.progress();
@@ -346,8 +398,9 @@ impl App {
     }
 
     /// Whether [`App::next`] wants to be asked again soon, even if nothing happens.
-    pub fn busy(&self) -> bool {
+    pub fn busy(&self, now: u64) -> bool {
         self.running.is_some()
+            || self.can_ask() && self.desk.busy(self.tab, now)
             || self.deletion.is_some()
             || self.question.is_some()
             || self.device().is_some() && self.talk != Talk::Idle
@@ -383,6 +436,7 @@ impl App {
     fn forget(&mut self) {
         (self.player, self.listening) = (Player::Looking, false);
         (self.talk, self.question) = (Talk::Listen, None);
+        (self.desk, self.extras, self.unpair) = (Desk::default(), 0, None);
         self.songs.clear();
         self.ticked.clear();
         self.deleting = match self.deletion.take() {
@@ -402,6 +456,197 @@ impl App {
                 Talk::Listen
             };
             self.tries = 0;
+        }
+    }
+
+    /// A click on the page, or a change with what AstroBox says about it. `id` is what the page
+    /// called it. Only what the plugin has to do itself does nothing here.
+    pub fn click(&mut self, id: &str, change: Option<&str>, now: u64) {
+        let (name, what) = id.split_once(':').unwrap_or((id, ""));
+        let number = || what.parse::<u8>().ok();
+        let key = || u64::from_str_radix(what, 16).ok();
+        let address = || click::address(what);
+        let on = change.and_then(page::checked);
+        match name {
+            click::TICK_ALL => self.tick_all(true),
+            click::TICK_NONE => self.tick_all(false),
+            click::DELETE => self.ask_whether_sure(true),
+            click::KEEP => self.ask_whether_sure(false),
+            click::DELETE_NOW => self.delete(now),
+            click::STOP => self.stop(),
+            click::CLEAR => self.clear(),
+            click::TICK => {
+                if let Ok(mark) = u32::from_str_radix(what, 16) {
+                    self.tick(mark, on);
+                }
+            }
+            click::REMOVE => {
+                if let Ok(id) = what.parse() {
+                    self.remove(id);
+                }
+            }
+            click::DEVICE => self.choose(what, now),
+
+            click::TAB => {
+                self.tab = match what {
+                    "playlists" => Tab::Playlists,
+                    "sound" => Tab::Sound,
+                    "headphones" => Tab::Headphones,
+                    _ => Tab::Songs,
+                };
+                (self.choosing, self.unpair) = (false, None);
+                self.desk.wake(now);
+            }
+            click::AGAIN => self.desk.wake(now),
+            click::OPEN => {
+                if let Some(list) = number().filter(|list| usize::from(*list) <= PLAYLISTS) {
+                    (self.list, self.choosing) = (list, false);
+                    self.desk.wake(now);
+                }
+            }
+            click::CHOOSE => {
+                self.choosing = what == "on" && self.list != 0;
+                self.desk.wake(now);
+            }
+            click::ORDER => {
+                if let Some(order) = number() {
+                    let list = self.list;
+                    self.desk.change(Change::Order { list, order }, now);
+                }
+            }
+            click::PUT => {
+                if let Some(key) = key() {
+                    self.put(key, on, now);
+                }
+            }
+            click::TAKE => {
+                if let Some(key) = key() {
+                    self.put(key, Some(false), now);
+                }
+            }
+            click::UP | click::DOWN => {
+                if let Some(key) = key() {
+                    self.shift(key, name == click::UP, now);
+                }
+            }
+
+            click::QUALITY => {
+                if let Some(quality) = number() {
+                    self.desk.change(Change::Quality(quality), now);
+                }
+            }
+            click::JOINT => {
+                let now_on = self.settings(now).is_some_and(|settings| settings.joint);
+                self.desk.change(Change::Joint(on.unwrap_or(!now_on)), now);
+            }
+            click::RESERVE => {
+                if let Ok(reserve) = what.parse() {
+                    self.desk.change(Change::Reserve(reserve), now);
+                }
+            }
+            click::SLEEP => {
+                if let Some(minutes) = number() {
+                    self.desk.change(Change::Sleep(minutes), now);
+                }
+            }
+            click::VOLUME => {
+                let Some(volume) = self.settings(now).and_then(|settings| settings.volume) else {
+                    return;
+                };
+                let volume = match what {
+                    "down" => Some(volume.saturating_sub(VOLUME_STEP)),
+                    "up" => Some(volume.saturating_add(VOLUME_STEP)),
+                    _ => change
+                        .and_then(page::value)
+                        .map(|value| value.round().clamp(0.0, 127.0) as u8),
+                };
+                if let Some(volume) = volume {
+                    self.desk.change(Change::Volume(volume.min(LOUDEST)), now);
+                }
+            }
+
+            click::SEARCH => self.desk.wish(Wish::Search, now),
+            click::STOP_SEARCH => self.desk.wish(Wish::StopSearch, now),
+            click::DISCONNECT => self.desk.wish(Wish::Disconnect, now),
+            click::PAIR_AGAIN => self.desk.wish(Wish::PairAgain, now),
+            click::CONNECT => {
+                if let Some(address) = address() {
+                    self.desk.wish(Wish::Connect(address), now);
+                }
+            }
+            click::UNPAIR => {
+                self.unpair = address();
+                self.desk.wake(now);
+            }
+            click::STAY_PAIRED => self.unpair = None,
+            click::UNPAIR_NOW => {
+                if let Some(address) = self.unpair.take() {
+                    self.desk.wish(Wish::Forget(address), now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How the player is set, with what the person has just clicked.
+    pub fn settings(&self, now: u64) -> Option<Settings> {
+        self.desk.settings(now)
+    }
+
+    /// The playlist that is open, and its songs: those on the band, and how many are not.
+    pub fn listed(&self) -> Option<(Vec<&OnBand>, usize)> {
+        let keys = self.desk.list(self.list.checked_sub(1)?)?;
+        let songs = keys
+            .iter()
+            .filter_map(|key| self.songs.iter().find(|song| song.key == *key));
+        let songs: Vec<_> = songs.collect();
+        let missing = keys.len() - songs.len();
+        Some((songs, missing))
+    }
+
+    /// Puts a song into the open playlist or takes it out. `on` is None for the other way round.
+    fn put(&mut self, key: u64, on: Option<bool>, now: u64) {
+        let Some(list) = self.list.checked_sub(1) else {
+            return;
+        };
+        let Some(keys) = self.desk.list(list) else {
+            return;
+        };
+        let there = keys.contains(&key);
+        let on = on.unwrap_or(!there);
+        if on == there {
+            return;
+        }
+        let edit = if on {
+            Edit::Add(vec![key])
+        } else {
+            Edit::Remove(vec![key])
+        };
+        self.desk.edit(list, edit, now);
+    }
+
+    /// The song changes places with the one above it or below it. Songs that are not on the band
+    /// and cannot be seen do not count.
+    fn shift(&mut self, key: u64, up: bool, now: u64) {
+        let Some(list) = self.list.checked_sub(1) else {
+            return;
+        };
+        let Some(keys) = self.desk.list(list) else {
+            return;
+        };
+        let seen = |key: &u64| self.songs.iter().any(|song| song.key == *key);
+        let Some(at) = keys.iter().position(|one| *one == key) else {
+            return;
+        };
+        let to = if up {
+            keys[..at].iter().rposition(seen)
+        } else {
+            let below = keys[at + 1..].iter().position(seen);
+            below.map(|next| at + 1 + next)
+        };
+        if let Some(to) = to {
+            let to = to as u16;
+            self.desk.edit(list, Edit::Move { key, to }, now);
         }
     }
 
@@ -569,6 +814,7 @@ impl App {
     fn give_up(&mut self, missing: Missing, now: u64) {
         self.player = Player::Missing(missing);
         (self.question, self.reading) = (None, Vec::new());
+        (self.desk, self.unpair) = (Desk::default(), None);
         self.songs.clear();
         self.talk = match missing {
             // Whoever said no is not asked again before they click.
@@ -609,6 +855,10 @@ impl App {
                     Err(text) => self.message_was_lost(Missing::from_text(&text), now),
                 }
             }
+            Token::Desk(number) => {
+                let result = result.map_err(|text| Missing::from_text(&text));
+                self.desk.sent(number, result, now);
+            }
             Token::Question(number) => {
                 let Some(question) = &mut self.question else {
                     return;
@@ -639,9 +889,19 @@ impl App {
             return;
         };
         // The song that is being sent has numbers of its own, so the kind matters, too.
-        if let Answer::Delete { outcome, free } = answer {
-            self.heard_about_deleting(number, outcome, free, now);
-            return;
+        match answer {
+            Answer::Delete { outcome, free } => {
+                self.heard_about_deleting(number, outcome, free, now);
+                return;
+            }
+            Answer::Settings(_)
+            | Answer::Headphones(_)
+            | Answer::Playlist(_)
+            | Answer::Refused(_) => {
+                self.desk.heard(number, &answer, now);
+                return;
+            }
+            Answer::Hello(_) | Answer::List(_) | Answer::Transfer { .. } => {}
         }
         if self
             .question
@@ -655,6 +915,7 @@ impl App {
             Answer::Hello(hello) => {
                 let version = hello.player.to_owned();
                 (self.count, self.free_kib) = (hello.songs, hello.free);
+                self.extras = hello.extras;
                 self.reading.clear();
                 if hello.version == wire::VERSION {
                     self.player = Player::Here { version };
@@ -667,6 +928,7 @@ impl App {
             Answer::List(list) => {
                 self.reading.extend(list.iter().map(|entry| OnBand {
                     mark: entry.mark,
+                    key: wire::key(&entry),
                     title: entry.title.to_owned(),
                     artist: entry.artist.to_owned(),
                     length_ms: entry.length_ms,
@@ -686,8 +948,28 @@ impl App {
             }
             // It could not tell. The songs may still work.
             Answer::Transfer { .. } => self.talk = Talk::Idle,
-            Answer::Delete { .. } => {}
+            _ => {}
         }
+    }
+
+    fn can_ask(&self) -> bool {
+        self.has_extras() && matches!(self.player, Player::Here { .. }) && self.device().is_some()
+    }
+
+    /// The next question about settings, playlists or headphones, whatever else is going on.
+    fn go_on_asking(&mut self, now: u64) -> Option<Do> {
+        if !self.can_ask() {
+            return None;
+        }
+        let address = self.device()?.address.clone();
+        let number = self.number.wrapping_add(1);
+        let message = self.desk.next(self.tab, number, now)?;
+        self.number = number;
+        Some(Do::Send {
+            address,
+            bytes: message.as_bytes().to_vec(),
+            token: Token::Desk(number),
+        })
     }
 
     /// What is to be done now. Ask until there is nothing more, and again after everything
@@ -695,6 +977,9 @@ impl App {
     pub fn next(&mut self, now: u64) -> Option<Do> {
         if let Some(file) = self.leftovers.pop() {
             return Some(Do::Remove { file });
+        }
+        if let Some(action) = self.go_on_asking(now) {
+            return Some(action);
         }
         if let Some(action) = self.go_on_deleting(now) {
             return Some(action);

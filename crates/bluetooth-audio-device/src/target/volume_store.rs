@@ -126,7 +126,27 @@ pub fn write(volume: Volume) -> bool {
     done
 }
 
+/// What these headphones told last is not written any more. With the core.
+pub fn drop_unsaved(address: [u8; 6]) {
+    unsafe {
+        PENDING_DIRTY &= PENDING_ADDRESS != address;
+    }
+}
+
+/// Takes them out of the file. Like [`write`] without the core, on the page's task.
+pub fn remove(address: [u8; 6]) {
+    if load(address).is_some() {
+        unsafe { WRITTEN = None };
+        write_records(None, address);
+    }
+}
+
 fn store(address: [u8; 6], volume: u8) -> bool {
+    write_records(Some(volume), address)
+}
+
+/// Writes the file anew: first these headphones, if they have a volume, then all the others.
+fn write_records(volume: Option<u8>, address: [u8; 6]) -> bool {
     let mut old = [0u8; FILE_SIZE];
     let valid = read_file(&mut old);
     let old_count = if valid {
@@ -137,9 +157,12 @@ fn store(address: [u8; 6], volume: u8) -> bool {
     let mut file = [0u8; FILE_SIZE];
     file[..4].copy_from_slice(&MAGIC);
     file[4] = 2;
-    let mut count = 1usize;
-    file[HEADER_SIZE..HEADER_SIZE + 6].copy_from_slice(&address);
-    file[HEADER_SIZE + 6] = volume.min(0x7f);
+    let mut count = 0usize;
+    if let Some(volume) = volume {
+        file[HEADER_SIZE..HEADER_SIZE + 6].copy_from_slice(&address);
+        file[HEADER_SIZE + 6] = volume.min(0x7f);
+        count = 1;
+    }
     for index in 0..old_count {
         if count == RECORDS {
             break;

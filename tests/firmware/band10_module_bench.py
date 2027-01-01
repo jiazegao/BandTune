@@ -534,6 +534,9 @@ class Module(base.Band10):
         if code == 87:
             return 2 if who and who.paired else 0
         if code == 90:
+            if p[:6] in [a for a, _, _ in self.also_paired]:
+                self.at(120, lambda: self.unpaired(p[:6]))
+                return 0
             if not (who and who.paired):
                 return 1
             who.paired = False
@@ -550,6 +553,10 @@ class Module(base.Band10):
         if code == 37:
             self.scan_mode = p[0]
         return self.scan_mode if code == 38 else 0
+
+    def unpaired(self, address):
+        self.also_paired = tuple(x for x in self.also_paired if x[0] != address)
+        self.tell(9, address, 1, 0)
 
     def tables(self):
         return [self.w(self.w(HANDLE) + 4)] + [t for t in self.registry if CODE <= t < CODE + 0x100000]

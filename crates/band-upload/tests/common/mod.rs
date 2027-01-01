@@ -7,7 +7,11 @@ use std::rc::Rc;
 
 use band_player_core::library;
 use band_upload::receiver::{Band, FULL_PACE, WINDOW, Window};
-use band_upload::wire::{self, BLOCK, Checksum, Entry, Marks, News, PIECE, Plan, RECORD, Request};
+use band_upload::remote::Remote;
+use band_upload::wire::{
+    self, Address, BLOCK, Change, Checksum, Connection, Edit, Entry, Headset, LISTED, Link, Marks,
+    News, Outcome, PIECE, PLAYLISTS, Plan, RECORD, Request, Settings, Status, Trouble, Wish,
+};
 
 /// What a file holds, and what of it would survive a power cut.
 #[derive(Clone, Default, Debug)]
@@ -47,6 +51,224 @@ pub struct FakeBand {
     pub playing: Vec<u32>,
     /// The most songs that it deletes at a time.
     pub portion: usize,
+    pub player: FakePlayer,
+}
+
+/// Settings, playlists and headphones.
+#[derive(Clone)]
+pub struct FakePlayer {
+    pub settings: Settings,
+    pub lists: [Vec<u64>; PLAYLISTS],
+    pub headsets: Vec<FakeHeadset>,
+    /// Every request is refused with this.
+    pub refuses: Option<Outcome>,
+    /// So many more looks at the connection until a call is over.
+    pub rings: u32,
+    /// Changes that were carried out, those included that changed nothing.
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeHeadset {
+    pub address: Address,
+    pub name: String,
+    pub paired: bool,
+    pub last: bool,
+    pub active: bool,
+    /// 0 until a search finds them.
+    pub signal: i8,
+    /// Out of reach they answer neither a call nor a search.
+    pub near: bool,
+}
+
+impl FakeHeadset {
+    pub fn new(last_byte: u8, name: &str, paired: bool) -> Self {
+        Self {
+            address: [1, 2, 3, 4, 5, last_byte],
+            name: name.into(),
+            paired,
+            last: false,
+            active: false,
+            signal: 0,
+            near: true,
+        }
+    }
+}
+
+impl Default for FakePlayer {
+    fn default() -> Self {
+        Self {
+            settings: Settings {
+                quality: 53,
+                ..Settings::default()
+            },
+            lists: Default::default(),
+            headsets: Vec::new(),
+            refuses: None,
+            rings: 0,
+            changes: Vec::new(),
+        }
+    }
+}
+
+impl FakePlayer {
+    /// A call goes on with every look.
+    fn ring(&mut self) {
+        let link = &mut self.settings.link;
+        if link.connection != Connection::Connecting {
+            return;
+        }
+        if self.rings != 0 {
+            self.rings -= 1;
+            return;
+        }
+        let called = self.headsets.iter().position(|one| one.active).unwrap();
+        if self.headsets[called].near {
+            for (at, one) in self.headsets.iter_mut().enumerate() {
+                one.last = at == called;
+            }
+            self.headsets[called].paired = true;
+            (link.connection, link.trouble) = (Connection::Connected, Trouble::None);
+            self.settings.volume = Some(64);
+            self.settings.agreed = Some((self.settings.quality, self.settings.joint));
+        } else {
+            self.headsets[called].active = false;
+            (link.connection, link.trouble) = (Connection::Failed, Trouble::NoAnswer);
+        }
+    }
+
+    fn call(&mut self, address: Address) {
+        let link = &mut self.settings.link;
+        if [Connection::Connecting, Connection::Connected].contains(&link.connection) {
+            return;
+        }
+        for one in &mut self.headsets {
+            one.active = one.address == address;
+        }
+        (link.connection, link.searching) = (Connection::Connecting, false);
+    }
+}
+
+impl Remote for FakeBand {
+    fn settings(&mut self) -> Result<Settings, Outcome> {
+        self.player.refuses.map_or(Ok(()), Err)?;
+        self.player.ring();
+        Ok(self.player.settings)
+    }
+
+    fn change(&mut self, change: Change) -> Result<(), Outcome> {
+        let player = &mut self.player;
+        player.refuses.map_or(Ok(()), Err)?;
+        let settings = &mut player.settings;
+        match change {
+            Change::Volume(wanted) => match &mut settings.volume {
+                Some(volume) => *volume = wanted,
+                None => return Err(Trouble::NoHeadphones.into()),
+            },
+            Change::Quality(quality) => {
+                settings.quality = quality;
+                settings.agreed = settings.agreed.map(|(_, joint)| (quality, joint));
+            }
+            Change::Joint(on) => settings.joint = on,
+            Change::Reserve(reserve) => settings.reserve = reserve,
+            Change::Order { list, order } => settings.orders[usize::from(list)] = order,
+            Change::Sleep(minutes) => settings.sleep = minutes,
+        }
+        player.changes.push(change);
+        Ok(())
+    }
+
+    fn headphones(&mut self, see: &mut dyn FnMut(&Headset)) -> Result<Link, Outcome> {
+        self.player.refuses.map_or(Ok(()), Err)?;
+        self.player.ring();
+        for one in &self.player.headsets {
+            if one.paired || one.signal != 0 || one.active {
+                see(&Headset {
+                    address: one.address,
+                    paired: one.paired,
+                    last: one.last,
+                    active: one.active,
+                    signal: one.signal,
+                    name: &one.name,
+                });
+            }
+        }
+        Ok(self.player.settings.link)
+    }
+
+    fn wish(&mut self, wish: Wish) -> Result<(), Outcome> {
+        let player = &mut self.player;
+        player.refuses.map_or(Ok(()), Err)?;
+        match wish {
+            Wish::Search => {
+                player.settings.link.searching = true;
+                for (place, one) in (0..).zip(&mut player.headsets) {
+                    one.signal = if one.near { -40 - place } else { 0 };
+                }
+            }
+            Wish::StopSearch => player.settings.link.searching = false,
+            Wish::Connect(address) => player.call(address),
+            Wish::Disconnect => {
+                player
+                    .headsets
+                    .iter_mut()
+                    .for_each(|one| one.active = false);
+                player.settings.link.connection = Connection::Away;
+                (player.settings.volume, player.settings.agreed) = (None, None);
+            }
+            Wish::PairAgain => {
+                let last = player.headsets.iter().find(|one| one.last);
+                if let Some(address) = last.map(|one| one.address) {
+                    player.call(address);
+                }
+            }
+            Wish::Forget(address) => {
+                let one = player
+                    .headsets
+                    .iter_mut()
+                    .find(|one| one.address == address);
+                if let Some(one) = one {
+                    if one.active {
+                        return Err(Trouble::Busy.into());
+                    }
+                    (one.paired, one.last) = (false, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn playlist(&mut self, list: u8) -> Result<&[u64], Outcome> {
+        self.player.refuses.map_or(Ok(()), Err)?;
+        Ok(&self.player.lists[usize::from(list)])
+    }
+
+    fn edit(&mut self, list: u8, edit: Edit) -> Result<(), Outcome> {
+        self.player.refuses.map_or(Ok(()), Err)?;
+        let keys = &mut self.player.lists[usize::from(list)];
+        match edit {
+            Edit::Remove(gone) => keys.retain(|key| !gone.iter().any(|one| one == *key)),
+            Edit::Add(new) => {
+                for key in new.iter() {
+                    if keys.contains(&key) {
+                        continue;
+                    }
+                    if keys.len() == usize::from(LISTED) {
+                        return Err(Outcome::new(Status::Full, LISTED.into()));
+                    }
+                    keys.push(key);
+                }
+            }
+            Edit::Move { key, to } => {
+                if let Some(at) = keys.iter().position(|one| *one == key) {
+                    keys.remove(at);
+                    keys.insert(usize::from(to).min(keys.len()), key);
+                }
+            }
+        }
+        self.player.settings.edition = self.player.settings.edition.wrapping_add(1);
+        Ok(())
+    }
 }
 
 impl Default for FakeBand {
@@ -67,6 +289,7 @@ impl Default for FakeBand {
             packs: Vec::new(),
             playing: Vec::new(),
             portion: usize::MAX,
+            player: FakePlayer::default(),
         }
     }
 }
@@ -116,6 +339,7 @@ impl FakeBand {
             files,
             free: self.free,
             packs: self.packs.clone(),
+            player: self.player.clone(),
             ..Self::default()
         }
     }

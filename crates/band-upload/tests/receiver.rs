@@ -593,6 +593,7 @@ fn the_phone_learns_what_is_there() {
         panic!("{hello:?}")
     };
     assert_eq!((hello.version, hello.songs, hello.player), (1, 43, "1.0.0"));
+    assert_eq!(hello.extras, wire::EXTRAS);
     assert_eq!(
         u64::from(hello.free),
         ((50 << 20)

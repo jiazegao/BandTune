@@ -1,4 +1,5 @@
-//! Takes in songs from the AstroBox plugin: connects `band_upload` to this band.
+//! Talks with the AstroBox plugin and takes in songs from it: connects `band_upload` to this
+//! band.
 //!
 //! The Supervisor hands over the phone's messages on the UI task, also while the
 //! screen is off and before the player was ever opened. Everything here stays on
@@ -11,14 +12,15 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
 use band_player_core::library::{self, HEADER, RECORD};
 use band_upload::receiver::{Band, FULL_PACE, Receiver, WINDOW, Window};
-use band_upload::wire::{Entry, Marks};
+use band_upload::remote::Remote;
+use band_upload::wire::{Change, Edit, Entry, Headset, Link, Marks, Outcome, Settings, Wish};
 use band10_firmware::*;
 use canopus_abi::{CONNECT_BINARY, CanopusContext, ContextV1, SVC_TIME, services_has};
 use canopus_runtime::connect::{self, Delivery};
 
 use super::audio_stream;
 use super::gfx::firmware;
-use super::player_ui;
+use super::player_ui::{self, remote};
 
 /// The player's own songs. Song packs lie in the folders of their watch faces.
 const FOLDER: &str = "/data/band_player";
@@ -281,6 +283,32 @@ fn read_list(list: &Path, folder: &str, see: &mut dyn FnMut(&Entry, &[u8; RECORD
 // ---- the band ----
 
 struct Here;
+
+impl Remote for Here {
+    fn settings(&mut self) -> Result<Settings, Outcome> {
+        remote::settings()
+    }
+
+    fn change(&mut self, change: Change) -> Result<(), Outcome> {
+        remote::change(change)
+    }
+
+    fn headphones(&mut self, see: &mut dyn FnMut(&Headset)) -> Result<Link, Outcome> {
+        remote::headphones(see)
+    }
+
+    fn wish(&mut self, wish: Wish) -> Result<(), Outcome> {
+        remote::wish(wish)
+    }
+
+    fn playlist(&mut self, list: u8) -> Result<&[u64], Outcome> {
+        remote::playlist(list)
+    }
+
+    fn edit(&mut self, list: u8, edit: Edit) -> Result<(), Outcome> {
+        remote::edit(list, edit)
+    }
+}
 
 impl Band for Here {
     type File = File;

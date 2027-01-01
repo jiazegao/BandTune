@@ -111,6 +111,11 @@ impl<P: Platform> Controller<P> {
         let Some(peer) = self.model.remembered else {
             return Ok(());
         };
+        self.call(peer)
+    }
+
+    /// Calls these headphones, unless others are connected or being called.
+    pub fn call(&mut self, peer: Peer) -> Result<(), P::Error> {
         self.select_peer(peer, false)
     }
 
@@ -266,6 +271,29 @@ impl<P: Platform> Controller<P> {
                 Err(error)
             }
         }
+    }
+
+    /// The band is not paired with these any more: nobody calls them again. `next` takes their
+    /// place. False if they are connected or being called; then nothing changes.
+    pub fn forget(&mut self, address: Address, next: Option<Peer>) -> bool {
+        let model = &mut self.model;
+        let these = |peer: Option<Peer>| peer.is_some_and(|peer| peer.address == address);
+        let idle = matches!(
+            model.connection,
+            ConnectionState::Disconnected | ConnectionState::Failed
+        );
+        if !idle && (these(model.connected) || these(model.selected)) {
+            return false;
+        }
+        if these(model.selected) {
+            (model.selected, model.last_error) = (None, 0);
+            model.connection = ConnectionState::Disconnected;
+        }
+        if these(model.remembered) {
+            model.remembered = next;
+        }
+        model.touch();
+        true
     }
 
     pub fn disconnected(&mut self, address: Address) {

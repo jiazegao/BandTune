@@ -463,6 +463,27 @@ fn the_sleep_timer_steps_through_its_times() {
 }
 
 #[test]
+fn the_sleep_timer_can_be_set_at_once() {
+    for now in [0, u32::MAX - 20 * MINUTE] {
+        let mut player = playing(3, Order::RepeatAll, 1);
+        player.set_sleep(60, now);
+        assert_eq!(player.sleep_minutes(now), Some(60));
+        // It begins anew with every setting, and never lasts longer than 90 minutes.
+        player.set_sleep(200, now.wrapping_add(MINUTE));
+        assert_eq!(player.sleep_minutes(now.wrapping_add(MINUTE)), Some(90));
+        player.set_sleep(0, now);
+        assert_eq!(player.sleep_minutes(now), None);
+        assert_eq!(player.tick(now.wrapping_add(99 * MINUTE), 5), Do::Nothing);
+        // A tap goes on from there.
+        player.next_sleep(now);
+        assert_eq!(player.sleep_minutes(now), Some(15));
+        player.set_sleep(30, now);
+        let later = now.wrapping_add(30 * MINUTE);
+        assert_eq!(player.tick(later, 5), Do::Pause);
+    }
+}
+
+#[test]
 fn the_sleep_timer_pauses_the_music() {
     for now in [0, u32::MAX - 15 * MINUTE + 1, u32::MAX - 7 * MINUTE] {
         let at = |ms: u32| now.wrapping_add(ms);
