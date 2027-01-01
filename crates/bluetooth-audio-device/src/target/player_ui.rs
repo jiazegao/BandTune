@@ -732,6 +732,9 @@ fn build(number: u32, scene: &mut Scene) {
     if !ui.told {
         tell_player(ui);
     }
+    if super::resident() {
+        bluetooth::sign_up_again();
+    }
     ask_band(ui);
     if super::resident()
         && let Some((snapshot, unsaved)) =

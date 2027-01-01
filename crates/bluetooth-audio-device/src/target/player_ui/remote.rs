@@ -43,6 +43,7 @@ fn ready() -> Result<&'static mut Ui, Outcome> {
         }
         look_for_songs(ui, false);
     }
+    bluetooth::sign_up_again();
     if !ui.told {
         tell_player(ui);
     }

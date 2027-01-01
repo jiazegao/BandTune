@@ -123,74 +123,20 @@ extern "C" fn sdp_work(_unused: i32, event: i32, argument: *mut core::ffi::c_voi
         unsafe { bt_free(argument) };
         return 0;
     }
-    let builder = unsafe {
-        sdp_builder_create(
-            0,
-            SdpSourceRecord::SERVICE_UUID,
-            SdpSourceRecord::PROFILE_VERSION,
-            0,
-            SdpSourceRecord::SERVICE_NAME.as_ptr(),
-        )
+    let source = unsafe { sdp_announce(&SdpSourceRecord::ATTRIBUTES) };
+    let remote = match source {
+        0 => 0,
+        _ => unsafe { sdp_announce(&SdpAvrcpControllerRecord::ATTRIBUTES) },
     };
-    if builder.is_null() {
-        r.last_error.store(ERR_SDP, Ordering::Release);
-        r.transport_state.store(TRANSPORT_FAILED, Ordering::Release);
-        unsafe { bt_free(argument) };
-        return 0;
-    }
-    for (id, value) in SdpSourceRecord::ATTRIBUTES {
-        unsafe {
-            sdp_set_raw_attribute(
-                builder,
-                id,
-                0,
-                value.len() as u16,
-                value.as_ptr() as *const core::ffi::c_void,
-            );
+    if remote == 0 {
+        if source != 0 {
+            unsafe { sdp_unregister(source) };
         }
-    }
-    let handle = unsafe { sdp_commit(builder) };
-    if handle == 0 {
-        r.last_error.store(ERR_SDP, Ordering::Release);
-        r.transport_state.store(TRANSPORT_FAILED, Ordering::Release);
-        unsafe { bt_free(argument) };
-        return 0;
-    }
-    let avrcp_builder = unsafe {
-        sdp_builder_create(
-            0,
-            SdpAvrcpControllerRecord::SERVICE_UUID,
-            SdpAvrcpControllerRecord::PROFILE_VERSION,
-            0,
-            SdpAvrcpControllerRecord::SERVICE_NAME.as_ptr(),
-        )
-    };
-    if avrcp_builder.is_null() {
-        unsafe { sdp_unregister(handle) };
-        r.last_error.store(ERR_SDP, Ordering::Release);
-        r.transport_state.store(TRANSPORT_FAILED, Ordering::Release);
-        unsafe { bt_free(argument) };
-        return 0;
-    }
-    for (id, value) in SdpAvrcpControllerRecord::ATTRIBUTES {
-        unsafe {
-            sdp_set_raw_attribute(
-                avrcp_builder,
-                id,
-                0,
-                value.len() as u16,
-                value.as_ptr().cast(),
-            );
-        }
-    }
-    let avrcp_handle = unsafe { sdp_commit(avrcp_builder) };
-    if avrcp_handle == 0 {
-        unsafe { sdp_unregister(handle) };
         r.last_error.store(ERR_SDP, Ordering::Release);
         r.transport_state.store(TRANSPORT_FAILED, Ordering::Release);
     } else {
-        r.sdp_handle.store(handle, Ordering::Release);
-        r.avrcp_sdp_handle.store(avrcp_handle, Ordering::Release);
+        r.sdp_handle.store(source, Ordering::Release);
+        r.avrcp_sdp_handle.store(remote, Ordering::Release);
         r.sdp_registered.store(1, Ordering::Release);
         r.transport_state.store(TRANSPORT_READY, Ordering::Release);
     }

@@ -876,10 +876,6 @@ pub unsafe fn bt_gap_stock_receive(state: *mut c_void, packet: *mut u8, length: 
 pub struct SdpSourceRecord;
 
 impl SdpSourceRecord {
-    pub const SERVICE_NAME: &'static [u8] = b"Vela Audio Source\0";
-    pub const SERVICE_UUID: u16 = 0x110A;
-    pub const PROFILE_VERSION: u16 = 0x0103;
-
     pub const ATTRIBUTES: [(u16, &'static [u8]); 6] = [
         // ServiceClassIDList: AudioSource
         (0x0001, ALIGNED_SERVICE_CLASS.as_slice()),
@@ -900,10 +896,6 @@ impl SdpSourceRecord {
 pub struct SdpAvrcpControllerRecord;
 
 impl SdpAvrcpControllerRecord {
-    pub const SERVICE_NAME: &'static [u8] = b"Vela Media Controller\0";
-    pub const SERVICE_UUID: u16 = 0x110E;
-    pub const PROFILE_VERSION: u16 = 0x0106;
-
     pub const ATTRIBUTES: [(u16, &'static [u8]); 6] = [
         (0x0001, ALIGNED_AVRCP_SERVICE_CLASS.as_slice()),
         (0x0004, ALIGNED_AVRCP_PROTOCOL.as_slice()),
@@ -955,30 +947,73 @@ const ALIGNED_AVRCP_SERVICE_NAME: AlignedValue<23> = AlignedValue([
 ]);
 const ALIGNED_AVRCP_FEATURES: AlignedValue<3> = AlignedValue([0x09, 0x00, 0x01]);
 
-pub unsafe fn sdp_builder_create(
-    old_handle: u32,
-    _uuid: u16,
-    _version: u16,
-    selector: u8,
-    _name: *const u8,
-) -> *mut c_void {
-    // The firmware also has a builder, but it starts from the serial-port
-    // template and keeps the length of values it replaces. The module supplies
-    // every attribute, so start from an empty list as on the Band 11. The
-    // list builder has a four-byte ownership prefix, followed by two words.
-    if old_handle != 0 || selector != 0 {
-        return core::ptr::null_mut();
-    }
-    let allocation = unsafe { bt_alloc(12) }.cast::<u8>();
-    if allocation.is_null() {
-        return core::ptr::null_mut();
-    }
+/// Announces a service with these attributes and answers its handle, or 0 if that failed. If the
+/// band announces exactly this already, that record stays the only one: some bands keep their
+/// records when Bluetooth goes off. Only on the task that owns Bluetooth.
+pub unsafe fn sdp_announce(attributes: &[(u16, &[u8])]) -> u32 {
     unsafe {
+        if let Some(handle) = sdp_find(attributes) {
+            return handle;
+        }
+        // The firmware also has a builder, but it starts from the serial-port
+        // template and keeps the length of values it replaces. The module supplies
+        // every attribute, so start from an empty list. The list has a four-byte
+        // ownership prefix, followed by two words.
+        let allocation = bt_alloc(12).cast::<u8>();
+        if allocation.is_null() {
+            return 0;
+        }
         core::ptr::write_bytes(allocation, 0, 12);
-        allocation.add(4).cast()
+        let builder = allocation.add(4).cast();
+        for (id, value) in attributes {
+            sdp_set_raw_attribute(builder, *id, 0, value.len() as u16, value.as_ptr().cast());
+        }
+        sdp_commit(builder)
     }
 }
-pub unsafe fn sdp_set_raw_attribute(
+
+/// The handle of a record that has all of these attributes. The word at `SDP_RECORDS` leads to
+/// the list. Records and attributes each have the address of the next one right before them; an
+/// attribute is its number, its length and its value, number 0 the record's handle.
+unsafe fn sdp_find(attributes: &[(u16, &[u8])]) -> Option<u32> {
+    /// More than any band has; only for the case that the list is not what it should be.
+    const MOST: usize = 64;
+    const SDP_RECORDS: usize = 0x200B_7890;
+    let table = memory_word(memory_word(SDP_RECORDS).filter(|list| *list != 0)?)?;
+    let mut record = memory_word(table + 8)?;
+    for _ in 0..MOST {
+        if record == 0 {
+            break;
+        }
+        let (mut same, mut handle) = (0, 0);
+        let mut attribute = memory_word(record)?;
+        for _ in 0..MOST {
+            if attribute == 0 {
+                break;
+            }
+            let head = memory_word(attribute)?;
+            // SAFETY: the firmware keeps the value right behind number and length.
+            let value =
+                unsafe { core::slice::from_raw_parts((attribute + 4) as *const u8, head >> 16) };
+            match (head as u16, value) {
+                (0, [0x0A, number @ ..]) if number.len() == 4 => {
+                    handle = number
+                        .iter()
+                        .fold(0, |all, byte| all << 8 | u32::from(*byte));
+                }
+                known => same += usize::from(attributes.contains(&known)),
+            }
+            attribute = memory_word(attribute - 4)?;
+        }
+        if same == attributes.len() && handle != 0 {
+            return Some(handle);
+        }
+        record = memory_word(record - 4)?;
+    }
+    None
+}
+
+unsafe fn sdp_set_raw_attribute(
     builder: *mut c_void,
     id: u16,
     prefix: u16,
@@ -995,7 +1030,7 @@ pub unsafe fn sdp_set_raw_attribute(
         value
     )
 }
-pub unsafe fn sdp_commit(builder: *mut c_void) -> u32 {
+unsafe fn sdp_commit(builder: *mut c_void) -> u32 {
     call!(
         SDP_COMMIT,
         unsafe extern "C" fn(*mut c_void) -> u32,

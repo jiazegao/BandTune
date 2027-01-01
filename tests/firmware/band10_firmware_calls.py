@@ -528,8 +528,15 @@ class Band10(unittest.TestCase):
         self.assertEqual(seen[a][1], bytes.fromhex('350319110a'))
         self.assertEqual(seen[a][4].hex(), '35103506190100090019350619110d090103'[:36])
         self.assertEqual(seen[b][1][-2:], b'\x11\x0c')
-        self.rust('sdp_remove', a)  # gone already
+        # asked again, the band keeps the records that it has
+        self.assertEqual((self.rust('sdp', 1), self.rust('sdp', 0)), (b, a))
+        self.assertEqual(self.walk(table + 8, 4), records)
+        self.rust('sdp_remove', a)
         self.assertEqual(len(self.walk(table + 8, 4)), 1)
+        # only the one that is missing comes back
+        c = self.rust('sdp', 0)
+        self.assertEqual((self.rust('sdp', 1), len(self.walk(table + 8, 4))), (b, 2))
+        self.rust('sdp_remove', c)
         self.rust('sdp_remove', b)
         self.assertEqual((self.walk(table + 8, 4), self.blocks), ([], before))
         self.rust('sdp_remove', a)

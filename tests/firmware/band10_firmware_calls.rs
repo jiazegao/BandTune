@@ -60,12 +60,7 @@ entry!(test_filter(cb: PairRequestCallback) -> u32 {
 entry!(test_forward_pair(a: *const u8) -> i32 { bt_forward_pair_request(core::ptr::null_mut(), a) });
 entry!(test_hook(h: BtGapTransportReceive) -> bool { bt_gap_install_receive_hook(h) });
 entry!(test_sdp(which: u32) -> u32 {
-    let b = sdp_builder_create(0, 0, 0, 0, core::ptr::null());
-    let list = if which == 0 { SdpSourceRecord::ATTRIBUTES } else { SdpAvrcpControllerRecord::ATTRIBUTES };
-    for (id, v) in list {
-        if sdp_set_raw_attribute(b, id, 0, v.len() as u16, v.as_ptr().cast()).is_null() { return 0; }
-    }
-    sdp_commit(b)
+    sdp_announce(if which == 0 { &SdpSourceRecord::ATTRIBUTES } else { &SdpAvrcpControllerRecord::ATTRIBUTES })
 });
 entry!(test_sdp_remove(h: u32) -> i32 { sdp_unregister(h) });
 entry!(test_found(p: *const DiscoveryResult, out: *mut u32) -> u32 {

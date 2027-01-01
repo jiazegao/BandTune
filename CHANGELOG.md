@@ -1,5 +1,12 @@
 # Changes
 
+## 1.1.1
+
+- After the band's battery saver, BandTune said "Bluetooth is off" until the band was restarted. Now
+  it finds Bluetooth again by itself.
+
+退出手环的超长续航模式后，随环听不再一直显示“蓝牙已关闭”，无需重启手环即可重新连接耳机。
+
 ## 1.1.0
 
 The AstroBox plugin can do everything now that the pages on the band can set up. It has three new
