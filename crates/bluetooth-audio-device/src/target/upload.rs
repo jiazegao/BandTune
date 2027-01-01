@@ -391,10 +391,8 @@ impl Band for Here {
     }
 
     fn free(&mut self) -> Result<u64, i32> {
-        let mut info = StorageInfo::default();
-        // SAFETY: the path ends in a zero, and the firmware fills the 64 bytes.
-        check(unsafe { nuttx_statfs(c"/data".as_ptr().cast(), &mut info) })?;
-        let free = info.available.min(info.blocks) * u64::from(info.block);
+        // SAFETY: on a task, as every use of files.
+        let free = unsafe { free_storage() }.map_err(|error| -error)?;
         Ok(free.saturating_sub(KEEP_FREE))
     }
 
@@ -428,7 +426,7 @@ impl Band for Here {
     #[inline(never)] // The PC tests ask it, too.
     fn pace(&mut self) -> u8 {
         // SAFETY: on the UI task.
-        let lit = unsafe { firmware::screen_state() } == firmware::SCREEN_ON;
+        let lit = firmware::is_lit();
         if !audio_stream::sent_within(MUSIC_LASTS_MS) {
             return if lit { PACE_WITH_SCREEN } else { FULL_PACE };
         }

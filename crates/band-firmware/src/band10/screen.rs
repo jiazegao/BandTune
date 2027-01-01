@@ -4,7 +4,9 @@
 //! `strlen` there), so each one was identified again by what its code does. "Names itself" means
 //! that it logs its own name and source file. All were then run in the emulator.
 
-use core::ffi::{c_char, c_void};
+use core::ffi::{CStr, c_char, c_void};
+
+use crate::Kind;
 
 /// Any widget: `lv_obj_t`.
 pub type Object = c_void;
@@ -103,11 +105,122 @@ functions! {
     /// `lvx_page_title_set_text`: sizes, centers and, if it is too long,
     /// slides the title that the firmware draws under the clock.
     fn set_title(title: *mut Object, text: *const u8) = 0x0C37_6BBD;
-    /// Answers [`SCREEN_ON`] or something smaller. The Supervisor asks it too.
+    /// Answers 2 when the screen is on, or something smaller. The Supervisor asks it too.
     fn screen_state() -> i32 = 0x0C47_2B21;
 }
 
-pub const SCREEN_ON: i32 = 2;
+/// A new widget without the band's theme, which would give it a fill, a border and padding.
+///
+/// # Safety
+/// Only on the UI task; `parent` must be alive.
+pub unsafe fn make(kind: Kind, parent: *mut Object) -> *mut Object {
+    static NO_THEME: u32 = 0;
+    let object = unsafe { create(class_for(kind), parent) };
+    if !object.is_null() {
+        unsafe { initialize(object, &NO_THEME) };
+    }
+    object
+}
+
+/// Whether `make` made the widget as one of this kind.
+///
+/// # Safety
+/// `object` must be alive.
+pub unsafe fn is(object: *mut Object, kind: Kind) -> bool {
+    unsafe { class_of(object) == class_for(kind) }
+}
+
+const fn class_for(kind: Kind) -> usize {
+    match kind {
+        Kind::Plain => PLAIN,
+        Kind::Label => LABEL,
+        Kind::Image => IMAGE,
+    }
+}
+
+/// The first words of every widget.
+#[repr(C)]
+struct Head {
+    class: usize,
+    parent: *mut Object,
+}
+
+/// # Safety
+/// `object` must be alive.
+unsafe fn class_of(object: *mut Object) -> usize {
+    unsafe { (*object.cast::<Head>()).class }
+}
+
+/// # Safety
+/// `object` must be alive.
+pub unsafe fn parent_of(object: *mut Object) -> *mut Object {
+    unsafe { (*object.cast::<Head>()).parent }
+}
+
+/// Whether there is a widget at this address.
+///
+/// # Safety
+/// Only on the UI task.
+pub unsafe fn is_widget(object: *mut Object) -> bool {
+    crate::in_ram(object) && CONSTANTS.contains(&unsafe { class_of(object) })
+}
+
+/// The title of a page, if it has one.
+///
+/// # Safety
+/// `record` must be what the Supervisor keeps of a page, and `root` the page's widget.
+pub unsafe fn title_of(record: *mut *mut Object, root: *mut Object) -> *mut Object {
+    unsafe {
+        let title = record.add(2).read();
+        if is_widget(title) && class_of(title) == TITLE && parent_of(title) == root {
+            title
+        } else {
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// The Supervisor makes a new drawing for each page, and keeps it until the page closes.
+pub const TITLE_EVERY_TIME: bool = false;
+
+/// How a label treats a text that is too long.
+///
+/// # Safety
+/// `label` must be a living label.
+pub unsafe fn long_mode(label: *mut Object) -> Option<u32> {
+    Some(u32::from(
+        unsafe { label.cast::<u8>().add(0x6C).read() } & 7,
+    ))
+}
+
+/// Whether an image shows this file: `lv_image_t::src`, the widget's own copy of the path.
+///
+/// # Safety
+/// `image` must be a living image.
+pub unsafe fn shows(image: *mut Object, path: &[u8]) -> bool {
+    unsafe {
+        let current = image.cast::<*const c_char>().byte_add(0x34).read();
+        !current.is_null() && CStr::from_ptr(current).to_bytes() == path
+    }
+}
+
+/// Whether the screen is on, and not only the clock that is always there.
+pub fn is_lit() -> bool {
+    const ON: i32 = 2;
+    unsafe { screen_state() == ON }
+}
+
+/// So that not every property is taken up alone, see [`STYLE_REFRESH`].
+///
+/// # Safety
+/// Only on the UI task, and back on before anything else happens.
+pub unsafe fn refresh_styles(on: bool) {
+    let refresh = core::ptr::with_exposed_provenance_mut::<u8>(STYLE_REFRESH);
+    unsafe { refresh.write_volatile(on.into()) };
+}
+
+/// The number of the event that a widget is deleted.
+pub const DELETED: u32 = 35;
 
 /// Where the firmware keeps its constants, widget classes among them.
 pub const CONSTANTS: core::ops::Range<usize> = 0x2C0A_0000..0x2C80_0000;

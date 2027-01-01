@@ -6,10 +6,9 @@
 mod module;
 mod target;
 
-/// The functions of the band's firmware. Each firmware has a crate of its own, all with the same
-/// names in it; the Canopus tool chooses one with the feature for the target.
-#[cfg(feature = "target-xiaomi-band-10-3-1-33")]
-use band10_firmware as band;
+/// The functions of the band's firmware. The Canopus tool chooses which one with the feature for
+/// the target.
+use band_firmware as band;
 
 pub use module::*;
 

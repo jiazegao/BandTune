@@ -15,4 +15,8 @@ description = "BandTune: plays music from the band on Bluetooth headphones"
 sources = ["crates/bluetooth-audio-device/Cargo.toml"]
 
 [targets]
-include = ["xiaomi-band-10-3.1.33"]
+include = [
+    "xiaomi-band-10-3.1.33",
+    "xiaomi-band-11-4.100.179",
+    "xiaomi-band-11-4.100.211",
+]

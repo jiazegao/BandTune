@@ -5,7 +5,7 @@ members = [
     "crates/bluetooth-audio-device",
     "crates/band-player-core",
     "crates/band-upload",
-    "crates/band10-firmware",
+    "crates/band-firmware",
     "plugin/phone",
     "plugin/astrobox",
 ]

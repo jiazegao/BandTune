@@ -435,12 +435,8 @@ impl Reader {
 
 /// Free bytes in the band's storage.
 pub fn free_bytes() -> Option<u64> {
-    let mut info = StorageInfo::default();
-    // SAFETY: the path ends in a zero, and the firmware fills the 64 bytes.
-    if unsafe { nuttx_statfs(c"/data".as_ptr().cast(), &mut info) } != 0 || info.block == 0 {
-        return None;
-    }
-    Some(info.available.min(info.blocks) * u64::from(info.block))
+    // SAFETY: on a task, as every use of files.
+    unsafe { free_storage() }.ok()
 }
 
 /// Bytes of [`Place::save`].

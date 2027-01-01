@@ -18,15 +18,15 @@
 //! brings the box and everything on it back.
 
 use core::cell::Cell;
-use core::ffi::{CStr, c_void};
+use core::ffi::c_void;
 use core::ptr::null_mut;
 
 use band_player_core::scene::{
     Align, Area, HEIGHT, Item, MAX_ITEMS, NONE, Overflow, RIM, Scene, TOP, WIDTH,
 };
 
-use crate::band::screen as firmware;
-use firmware::{Event, Object};
+use crate::band::{Kind, in_ram, screen as firmware};
+use firmware::{Event, Object, parent_of};
 
 /// Style properties and values, as in LVGL 9.0. The firmware's own setters pass
 /// the same numbers to `lv_obj_set_local_style_prop`.
@@ -64,14 +64,14 @@ const FLAGS_UNUSED: u32 = 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 11 | 1 << 12;
 /// The image widget sets it to ask for a closer look at a tap; the area is enough.
 const FLAG_HIT_TEST: u32 = 1 << 16;
 
-/// Event numbers. `lv_obj_delete` sends 35; the input code sends 1 when a finger
-/// comes down, 3 when it begins to scroll or slides off, 8 when it leaves, and 7
-/// after a tap that did not become a scroll.
+/// Event numbers. The input code sends 1 when a finger comes down, 3 when it begins
+/// to scroll or slides off, 8 when it leaves, and 7 after a tap that did not become
+/// a scroll. The number for a deleted widget depends on the firmware.
 const EVENT_PRESSED: u32 = 1;
 const EVENT_PRESS_LOST: u32 = 3;
 const EVENT_CLICKED: u32 = 7;
 const EVENT_RELEASED: u32 = 8;
-const EVENT_DELETE: u32 = 35;
+const EVENT_DELETE: u32 = firmware::DELETED;
 
 /// `LV_COLOR_FORMAT_RGB565`: two bytes for a pixel, like the panel.
 const RGB565: u32 = 0x12;
@@ -82,25 +82,6 @@ const KEEP_FREE: u32 = 1 << 20;
 const SCROLL_VERTICAL: u32 = 0b1100;
 const LONG_DOTS: u32 = 1;
 const LONG_SLIDE: u32 = 3;
-
-/// The first words of every widget.
-#[repr(C)]
-struct Head {
-    class: usize,
-    parent: *mut Object,
-}
-
-/// # Safety
-/// `object` must be alive.
-pub unsafe fn class_of(object: *mut Object) -> usize {
-    unsafe { (*object.cast::<Head>()).class }
-}
-
-/// # Safety
-/// `object` must be alive.
-pub unsafe fn parent_of(object: *mut Object) -> *mut Object {
-    unsafe { (*object.cast::<Head>()).parent }
-}
 
 /// Fonts are made once for each size and kept: making one reads the font file.
 const FONTS: usize = 12;
@@ -147,26 +128,6 @@ unsafe fn line_height(font: *mut c_void, size: u8) -> i32 {
     }
 }
 
-/// Whether a pointer can be an object of the firmware: in SRAM or in the PSRAM
-/// that holds its heap, and aligned.
-pub fn in_ram(pointer: *mut c_void) -> bool {
-    let address = pointer.addr();
-    address.is_multiple_of(4)
-        && ((0x2000_0000..0x2016_0000).contains(&address)
-            || (0x3C00_0000..0x3D00_0000).contains(&address))
-}
-
-/// A widget without the band's theme, which would give it a fill, a border and
-/// padding.
-unsafe fn create(class: usize, parent: *mut Object) -> *mut Object {
-    static NO_THEME: u32 = 0;
-    let object = unsafe { firmware::create(class, parent) };
-    if !object.is_null() {
-        unsafe { firmware::initialize(object, &NO_THEME) };
-    }
-    object
-}
-
 /// Gives a widget these style properties, and one for while it is pressed. Only
 /// what differs is stored, and the firmware takes all of it up at once. For each
 /// property alone it would, for instance, measure a text again.
@@ -179,10 +140,9 @@ unsafe fn restyle(
     normal: &[(u32, usize)],
     pressed: Option<(u32, usize)>,
 ) {
-    let refresh = core::ptr::with_exposed_provenance_mut::<u8>(firmware::STYLE_REFRESH);
     let mut changed = None;
     unsafe {
-        refresh.write_volatile(0);
+        firmware::refresh_styles(false);
         for &(property, value) in normal {
             let mut old = 0;
             if firmware::get_style(object, property, &mut old) != 1 || old != value {
@@ -194,7 +154,7 @@ unsafe fn restyle(
         if let Some((property, value)) = pressed {
             firmware::set_style(object, property, value, style::PRESSED);
         }
-        refresh.write_volatile(1);
+        firmware::refresh_styles(true);
         if let Some(property) = changed
             && !fresh
         {
@@ -305,11 +265,11 @@ fn hash_item(item: &Item, scene: &Scene) -> u32 {
     .0
 }
 
-const fn class_for(item: &Item) -> usize {
+const fn kind_of(item: &Item) -> Kind {
     match item {
-        Item::Box { .. } => firmware::PLAIN,
-        Item::Text { .. } => firmware::LABEL,
-        Item::Image { .. } => firmware::IMAGE,
+        Item::Box { .. } => Kind::Plain,
+        Item::Text { .. } => Kind::Label,
+        Item::Image { .. } => Kind::Image,
     }
 }
 
@@ -403,7 +363,7 @@ impl Canvas {
         self.height.set(0);
         self.tapped.set(Some((tapped, number)));
         unsafe {
-            let container = create(firmware::PLAIN, root);
+            let container = firmware::make(Kind::Plain, root);
             if container.is_null() {
                 return false;
             }
@@ -440,7 +400,7 @@ impl Canvas {
             let have = firmware::children(container) as usize;
             let same = |(index, item): (usize, &Item)| {
                 let widget = firmware::child(container, index as i32);
-                widget.is_null() || class_of(widget) != class_for(item)
+                widget.is_null() || !firmware::is(widget, kind_of(item))
             };
             let limit = have.min(items.len());
             let keep = items[..limit]
@@ -471,7 +431,7 @@ impl Canvas {
                 let widget = if index < keep {
                     firmware::child(container, index as i32)
                 } else {
-                    self.add(container, class_for(item))
+                    self.add(container, kind_of(item))
                 };
                 if widget.is_null() {
                     break; // No memory. The next drawing tries again from here.
@@ -503,14 +463,14 @@ impl Canvas {
         }
     }
 
-    unsafe fn add(&'static self, container: *mut Object, class: usize) -> *mut Object {
+    unsafe fn add(&'static self, container: *mut Object, kind: Kind) -> *mut Object {
         unsafe {
-            let widget = create(class, container);
-            if !widget.is_null() && class != firmware::LABEL {
+            let widget = firmware::make(kind, container);
+            if !widget.is_null() && kind != Kind::Label {
                 firmware::remove_flag(widget, FLAGS_UNUSED | FLAG_CLICKABLE | FLAG_HIT_TEST);
                 let data = core::ptr::from_ref(self).cast();
                 firmware::listen(widget, on_event, EVENT_CLICKED, data);
-                if class == firmware::PLAIN {
+                if kind == Kind::Plain {
                     for event in [EVENT_PRESSED, EVENT_PRESS_LOST, EVENT_RELEASED] {
                         firmware::listen(widget, on_event, event, data);
                     }
@@ -662,7 +622,7 @@ unsafe fn picture_of(root: *mut Object, scene: &Scene, index: usize, parts: usiz
     }
     unsafe {
         // The same widgets once more, on a sheet that is never seen.
-        let sheet = create(firmware::PLAIN, root);
+        let sheet = firmware::make(Kind::Plain, root);
         if sheet.is_null() {
             return null_mut();
         }
@@ -671,7 +631,7 @@ unsafe fn picture_of(root: *mut Object, scene: &Scene, index: usize, parts: usiz
         restyle(sheet, true, &place(at(card), card.h.into()), None);
         let mut whole = true;
         for item in items {
-            let widget = create(class_for(item), sheet);
+            let widget = firmware::make(kind_of(item), sheet);
             if widget.is_null() {
                 whole = false;
                 break;
@@ -725,7 +685,7 @@ unsafe fn show_card(container: *mut Object, index: usize, parts: u8, edge: Edge,
         restyle(firmware::child(container, index as i32), false, look, None);
         for part in index + 1..=index + usize::from(parts) {
             let part = firmware::child(container, part as i32);
-            if part.is_null() || class_of(part) == firmware::PLAIN {
+            if part.is_null() || firmware::is(part, Kind::Plain) {
                 continue;
             }
             if picture {
@@ -820,8 +780,7 @@ unsafe fn dress(widget: *mut Object, fresh: bool, item: &Item, scene: &Scene) ->
                 // With the right width the text has to be measured only once.
                 firmware::refresh_size(widget);
                 // Setting the mode also puts a sliding text back to its start.
-                let current = widget.cast::<u8>().add(0x6C).read() & 7;
-                if mode == LONG_SLIDE || u32::from(current) != mode {
+                if mode == LONG_SLIDE || firmware::long_mode(widget) != Some(mode) {
                     firmware::set_long_mode(widget, mode);
                 }
                 firmware::set_text(widget, scene.c_str(text));
@@ -849,14 +808,7 @@ unsafe fn dress(widget: *mut Object, fresh: bool, item: &Item, scene: &Scene) ->
 /// keeps its picture in the middle, whatever its size.
 unsafe fn show_image(widget: *mut Object, scene: &Scene, path: band_player_core::scene::Span) {
     let wanted = scene.str(path);
-    // `lv_image_t::src`: the widget's own copy of the path.
-    let shows_it = || unsafe {
-        let current = widget
-            .cast::<*const core::ffi::c_char>()
-            .byte_add(0x34)
-            .read();
-        !current.is_null() && CStr::from_ptr(current).to_bytes() == wanted.as_bytes()
-    };
+    let shows_it = || unsafe { firmware::shows(widget, wanted.as_bytes()) };
     // Anything that does not begin like a path would be taken for something else.
     if wanted.starts_with('/') {
         if shows_it() {

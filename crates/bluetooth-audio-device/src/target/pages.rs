@@ -25,6 +25,7 @@ use band_player_core::scene::Scene;
 use canopus_abi::*;
 
 use super::gfx::{self, Canvas};
+use crate::band::in_ram;
 use crate::band::screen::{self as firmware, Object};
 
 /// What the app supplies. Every call comes on the UI task and must return quickly.
@@ -232,27 +233,18 @@ pub fn go_to(page: u32) {
 /// gives out no widgets, so this reads them from its record of the page.
 ///
 /// `ui` is a `canopus_ui_context_v1`. Its word 1 is the cookie of the drawing
-/// side, a `canopus_target_ui_backend`: the root in word 0, the title in word 2.
+/// side, a record with the root in word 0.
 unsafe fn page_objects(ui: *mut c_void) -> Option<(*mut Object, *mut Object)> {
-    let is_widget = |object: *mut Object| {
-        gfx::in_ram(object) && firmware::CONSTANTS.contains(&unsafe { gfx::class_of(object) })
-    };
     unsafe {
-        if !gfx::in_ram(ui) {
+        if !in_ram(ui) {
             return None;
         }
         let record = ui.cast::<*mut *mut Object>().add(1).read();
-        if !gfx::in_ram(record.cast()) {
+        if !in_ram(record.cast()) {
             return None;
         }
-        let (root, title) = (record.read(), record.add(2).read());
-        if !is_widget(root) {
-            return None;
-        }
-        let is_title = is_widget(title)
-            && gfx::class_of(title) == firmware::TITLE
-            && gfx::parent_of(title) == root;
-        Some((root, if is_title { title } else { null_mut() }))
+        let root = record.read();
+        firmware::is_widget(root).then(|| (root, firmware::title_of(record, root)))
     }
 }
 
@@ -350,6 +342,22 @@ unsafe fn create(ui: *mut c_void, number: u32, page: &'static Page) -> i32 {
     UI_OK
 }
 
+/// The Supervisor of the newer bands forgets its drawing of a page that leaves the screen, and
+/// closes the page if it gets no new one. The widgets stay, but the title may be another one.
+unsafe fn retitle(ui: *mut c_void, number: u32, page: &Page) {
+    let Some(scene) = build(number) else {
+        return;
+    };
+    unsafe {
+        if commit_title(ui, number, scene.title()) == UI_OK
+            && let Some((_, title)) = page_objects(ui)
+        {
+            page.title.set(title);
+            page.title_hash.set(gfx::hash_text(scene.title()));
+        }
+    }
+}
+
 fn tell(visible: bool) {
     if VISIBLE.swap(visible, Relaxed) != visible
         && let Some(app) = app()
@@ -396,6 +404,9 @@ unsafe fn enter(ui: *mut c_void, number: u32) -> i32 {
     tell(true);
     unsafe {
         if page.canvas.is_on(root) {
+            if firmware::TITLE_EVERY_TIME {
+                retitle(ui, number, page);
+            }
             redraw(number);
         } else {
             let result = create(ui, number, page);
@@ -455,7 +466,7 @@ unsafe extern "C" fn on_pause(_: *const ContextV1, page: u32, _: *mut c_void) {
     }
     // With the screen off there are no ticks. Otherwise one of them will see
     // whether another page of the app has come.
-    if unsafe { firmware::screen_state() } != firmware::SCREEN_ON {
+    if !firmware::is_lit() {
         tell(false);
     }
 }
