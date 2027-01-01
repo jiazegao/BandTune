@@ -1131,6 +1131,46 @@ pub fn use_library(
     }
 }
 
+/// The playlist that plays may have changed; `songs` are the ones that are in it now. A song that
+/// is still in it goes on without a break. If it was taken out, the next one takes over. Without
+/// any song left the music ends, and all songs of the band are the list again.
+pub fn use_list(core: &mut Core, songs: impl Iterator<Item = u16> + Clone, seed: u32) {
+    let was = current(core);
+    let playback = &mut *core.playback;
+    let (old, list) = (&playback.queue, playback.queue.source());
+    if list == Source::Local || old.songs().iter().copied().eq(songs.clone()) {
+        return;
+    }
+    let mut new = Queue::new();
+    new.fill(list, songs);
+    // Its number may mean another song from now on.
+    playback.ending = None;
+    let count = new.songs().len() as u16;
+    if count == 0 {
+        act(core, |player, _| player.stop());
+        let playback = &mut *core.playback;
+        let all = 0..playback.library.songs();
+        playback.queue.fill(Source::Local, all);
+        playback.follow_order();
+        let now = was.and_then(|song| playback.queue.find(song));
+        return settle(core, was.is_some(), now, seed);
+    }
+    let what = playback
+        .player
+        .list_changed(count, |at| new.find(old.song(at)?));
+    playback.queue = new;
+    renumber(playback);
+    carry_out(core, what, How::Jump);
+}
+
+/// The current song has another number, so the start that was noted for it needs that one.
+fn renumber(playback: &mut Session) {
+    let current = playback.player.current();
+    if let (Next::Start { song, .. }, Some(now)) = (&mut playback.next, current) {
+        *song = now;
+    }
+}
+
 /// Tells the rules about the queue, and which of its songs is the current one.
 fn settle(core: &mut Core, had_one: bool, now: Option<u16>, seed: u32) {
     let songs = core.playback.queue.songs().len() as u16;
@@ -1142,10 +1182,7 @@ fn settle(core: &mut Core, had_one: bool, now: Option<u16>, seed: u32) {
         _ => None,
     };
     act(core, |player, _| player.library(songs, now, seed));
-    let current = core.playback.player.current();
-    if let (Next::Start { song, .. }, Some(now)) = (&mut core.playback.next, current) {
-        *song = now;
-    }
+    renumber(&mut core.playback);
 }
 
 /// A song was tapped in a list: from now on this list plays.

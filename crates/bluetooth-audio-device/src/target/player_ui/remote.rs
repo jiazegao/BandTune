@@ -159,6 +159,7 @@ pub fn edit(list: u8, edit: Edit) -> Result<(), Outcome> {
     if changed {
         let saved = save_lists(ui);
         read_lists_again(ui);
+        tell_player(ui);
         pages::refresh();
         if !saved {
             return Err(Outcome::new(Status::Storage, ERRNO_EIO.unsigned_abs()));

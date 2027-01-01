@@ -241,8 +241,8 @@ pub fn on_band<'a>(keys: &'a [u64], library: &'a [u64]) -> impl Iterator<Item = 
 }
 
 /// The songs that play one after another, by their numbers in the library. It
-/// is made when a song is tapped in a list; later changes of a playlist do not
-/// disturb the music.
+/// is made when a song is tapped in a list, and made again when that list has
+/// changed.
 pub struct Queue {
     source: Source,
     songs: [u16; MAX_SONGS as usize],

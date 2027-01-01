@@ -483,8 +483,9 @@ fn read_lists_again(ui: &mut Ui) {
     }
 }
 
-/// Hands the songs to the player. If the core stays busy the next look does it, without
-/// a word: until then page and player would mean different songs by the same number.
+/// Hands the songs and the playlist that plays to the player. If the core stays busy the next look
+/// does it, without a word: until then page and player would mean different songs by the same
+/// number.
 fn tell_player(ui: &mut Ui) {
     let (library, playlists, seed) = (&ui.library, &ui.playlists, now_ms());
     let deleted = ui.deleted;
@@ -495,7 +496,12 @@ fn tell_player(ui: &mut Ui) {
             playback::begin(core, library, before, songs, seed);
             None
         }
-        None => playback::use_library(core, library, deleted, seed),
+        None => {
+            let lost = playback::use_library(core, library, deleted, seed);
+            let songs = songs_of(core.playback.queue.source(), library, playlists);
+            playback::use_list(core, songs, seed);
+            lost
+        }
     });
     ui.told = told.is_some();
     ui.deleted &= !ui.told;
@@ -1280,6 +1286,7 @@ fn tap(page: u32, code: u32) -> Option<u32> {
             if changed {
                 save_lists(ui);
                 read_lists_again(ui);
+                tell_player(ui);
             }
         }
         Action::Delete => delete(ui),

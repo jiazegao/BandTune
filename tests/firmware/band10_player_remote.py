@@ -293,27 +293,154 @@ class Remote(Phone):
         self.finish()
 
     def test_the_playlist_that_plays_is_changed(self):
-        """The music goes on as it was chosen, and what is played next from the page is the new list."""
-        h = self.session(songs=5, seconds=8)
+        """The song goes on without a break, and what follows comes from the list as it is now."""
+        h = self.session(songs=6, seconds=8)
         k = self.keys()
         self.phone_edits(0, self.PUT_IN, [k['Tone 2'], k['Tone 3'], k['Tone 4']])
         self.open_list('Liked')
         self.press('Tone 2')
         self.until_heard(h)
         since = len(h.heard)
-        self.phone_edits(0, self.TAKE_OUT, [k['Tone 2']])
-        self.phone_edits(0, self.MOVE, [k['Tone 4']], 0)
-        self.phone_edits(0, self.PUT_IN, [k['Tone 5']])
+        self.played.clear()
+        self.phone_edits(0, self.TAKE_OUT, [k['Tone 3']])
+        self.phone_edits(0, self.PUT_IN, [k['Tone 5'], k['Tone 6']])
+        self.phone_edits(0, self.MOVE, [k['Tone 6']], 1)
         self.is_playing('Tone 2')
-        self.wait(4000)
+        self.assertEqual(self.titles('Liked'), ['Tone 2', 'Tone 6', 'Tone 4', 'Tone 5'])
+        self.until(lambda: len(self.names()) == 3, 40000, 'the others')
+        self.assertEqual(self.names(), [6, 4, 5])
         self.assertLess(self.longest_pause(h, since - 1), 60)
-        self.assertEqual(self.titles('Liked'), ['Tone 4', 'Tone 3', 'Tone 5'])
-        self.press('Tone 3')
-        self.until_heard(h)
-        self.press('/next.bin')
-        self.until_heard(h)
+        # In front of the song that plays, too: back from there is the new one.
+        self.phone_edits(0, self.PUT_IN, [k['Tone 1']])
+        self.phone_edits(0, self.MOVE, [k['Tone 1']], 3)
         self.is_playing('Tone 5')
+        self.press('/previous.bin')
+        self.until_heard(h)
+        self.is_playing('Tone 1')
         self.finish()
+
+    def test_the_song_that_plays_is_taken_out_of_its_playlist(self):
+        """Music goes on with the next song at once, silence stays silence. With every play order."""
+        for order in range(4):
+            for doing in ('plays', 'is paused'):
+                with self.subTest(order=order, doing=doing):
+                    self.setUp()
+                    h = self.session(songs=6, seconds=30)
+                    k = self.keys()
+                    tones = [3, 1, 5, 4]
+                    self.phone_edits(1, self.PUT_IN, [k[f'Tone {n}'] for n in tones])
+                    self.phone_sets(self.ORDER, order, 2)
+                    self.open_list('List 1')
+                    self.press('Tone 1')
+                    self.until_heard(h, 200)
+                    if doing == 'is paused':
+                        self.play_pause()
+                        self.wait(1500)
+                    self.hide_app()
+                    self.played.clear()
+                    self.phone_edits(1, self.TAKE_OUT, [k['Tone 1']])
+                    if doing == 'plays':
+                        self.until_heard(h, ms=1500)
+                        now = self.names()[-1]
+                    else:
+                        self.quiet(h, doing, 2500)
+                        self.assertEqual(self.names(), [])
+                    self.show_app(PLAYER)
+                    if doing == 'is paused':
+                        self.assertTrue(self.says('0:00') and not self.says('Playing'), self.show())
+                        self.play_pause()
+                        self.until_heard(h)
+                        now = self.names()[-1]
+                    self.is_playing(f'Tone {now}')
+                    self.assertIn(now, (3, 5, 4) if order == 3 else (5,))
+                    # Two at once, this one among them.
+                    others = [n for n in (3, 5, 4) if n != now]
+                    self.phone_edits(1, self.TAKE_OUT, [k[f'Tone {now}'], k[f'Tone {others[0]}']])
+                    self.until_heard(h, ms=1500)
+                    self.is_playing(f'Tone {others[1]}')
+                    self.assertEqual(self.titles('List 1'), [f'Tone {others[1]}'])
+                    self.phone_edits(1, self.TAKE_OUT, [k[f'Tone {others[1]}']])
+                    self.wait(1000)
+                    self.quiet(h, 'after the last one', 2000)
+                    self.go(PLAYER)
+                    self.assertTrue(self.says(f'Tone {others[1]}', 'Library'), self.show())
+                    self.finish()
+
+    def test_a_playlist_changes_while_the_core_is_busy(self):
+        """Then the player hears of it at the next look."""
+        h = self.session(songs=4, seconds=30)
+        k = self.keys()
+        self.phone_edits(0, self.PUT_IN, [k['Tone 1'], k['Tone 2'], k['Tone 3']])
+        self.open_list('Liked')
+        self.press('Tone 1')
+        self.until_heard(h)
+        self.hold(2000)
+        self.phone_edits(0, self.TAKE_OUT, [k['Tone 1'], k['Tone 2']])
+        self.wait(3500)
+        self.until_heard(h)
+        self.is_playing('Tone 3')
+        self.finish()
+
+    def a_playlist_that_changes_all_the_time(self, seed, order, steps=30):
+        """Random changes from the phone and by hand. What plays is always in the list, a song that stays in
+        it is never interrupted, and the next one comes from the list as it is then.
+        """
+        r = random.Random(seed)
+        self.leave_out_the_sound()
+        h = self.session(songs=8, seconds=8)
+        k = self.keys()
+        number = {key: int(title[5:]) for title, key in k.items()}
+        inside = r.sample(list(k.values()), 4)
+        self.phone_edits(0, self.PUT_IN, inside)
+        self.phone_sets(self.ORDER, order, 1)
+        self.open_list('Liked')
+        self.press(f'Tone {number[inside[0]]}')
+        self.until_heard(h)
+        taken = 0
+        for step in range(steps):
+            plays, since = self.names()[-1], len(h.heard)
+            others = [x for x in k.values() if x not in inside]
+            what = r.randrange(5)
+            if what == 0 and len(inside) > 1:
+                out = r.sample(inside, r.randrange(1, len(inside)))
+                self.phone_edits(0, self.TAKE_OUT, out)
+                inside = [x for x in inside if x not in out]
+            elif what == 1 and others:
+                new = r.sample(others, r.randrange(1, min(3, len(others)) + 1))
+                self.phone_edits(0, self.PUT_IN, new)
+                inside += new
+            elif what == 2:
+                x, to = r.choice(inside), r.randrange(len(inside))
+                self.phone_edits(0, self.MOVE, [x], to)
+                inside.remove(x)
+                inside.insert(to, x)
+            elif what == 3 and len(inside) > 1:
+                self.go(PLAYER)
+                if self.shows('heart.bin'):
+                    self.press('/heart.bin')
+                inside = self.playlist(0)
+            self.assertEqual(self.playlist(0), inside)
+            self.wait(r.choice((20, 300, 1000, 3000)))
+            self.until_heard(h, ms=2000)
+            now = self.names()[-1]
+            self.assertIn(now, [number[x] for x in inside], f'step {step}')
+            taken += now != plays
+            if now == plays and order == 1:
+                self.assertLess(self.longest_pause(h, since - 1), 90, f'step {step}')
+        self.assertGreater(taken, 3, 'hardly anything happened')
+        self.finish()
+
+    def test_a_playlist_that_changes_all_the_time_1(self):
+        self.a_playlist_that_changes_all_the_time(1, 1)
+
+    def test_a_playlist_that_changes_all_the_time_2(self):
+        self.a_playlist_that_changes_all_the_time(2, 3)
+
+    def test_a_playlist_that_changes_all_the_time_3(self):
+        self.a_playlist_that_changes_all_the_time(3, 1)
+
+    def test_a_playlist_that_changes_all_the_time_4(self):
+        self.a_playlist_that_changes_all_the_time(4, 3)
 
     def test_a_tap_never_hits_what_came_in_its_place(self):
         """The list changes under the finger. The page that is still shown does not play another song."""

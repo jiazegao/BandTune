@@ -145,6 +145,37 @@ impl Player {
         answer
     }
 
+    /// The list that plays was changed. `now` tells where a song is in it now, or None if it was
+    /// taken out. What is still in the list goes on as if nothing had happened. If the current song
+    /// was taken out, the one after it takes over, as with Next; but silence stays silence.
+    pub fn list_changed(&mut self, count: u16, now: impl Fn(u16) -> Option<u16>) -> Do {
+        let (old, was) = (self.count, self.song);
+        let count = count.min(MAX_SONGS);
+        let now = |song: u16| now(song).filter(|song| *song < count);
+        self.count = count;
+        self.shuffle.follow(count, now);
+        if was < old
+            && let Some(song) = now(was)
+        {
+            self.song = song;
+            return Do::Nothing;
+        }
+        self.song = if count != 0 && self.order == Order::Shuffle {
+            self.shuffle.forward()
+        } else {
+            (was.saturating_add(1)..old).find_map(now).unwrap_or(0)
+        };
+        match self.state {
+            State::Playing if count != 0 => self.start(self.song, 0),
+            State::Stopped => {
+                self.place_ms = 0;
+                Do::Nothing
+            }
+            // A paused song, too: its file may still be open.
+            _ => self.stop(),
+        }
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
@@ -501,7 +532,7 @@ fn to_bytes(order: Order, song: u16, place_ms: u32) -> [u8; SAVED] {
 /// next one is drawn from all the others when it is needed. So a new round
 /// takes no time, and what played before it is still there to go back to.
 ///
-/// With an empty library only `mix` and `begin` may be called.
+/// With an empty library only `mix`, `follow` and `begin` may be called.
 struct Shuffle {
     ring: [u16; MAX_SONGS as usize],
     count: u16,
@@ -538,6 +569,51 @@ impl Shuffle {
         for _ in 1..count {
             self.forward();
         }
+    }
+
+    /// The songs have other numbers now: `now` tells them, or None for those that are gone.
+    /// Numbers that none of them has belong to new songs. The round goes on: what it has played
+    /// stays played, and the new songs are still to come. If the current song is gone, the path
+    /// ends with the one before it, and [`Shuffle::forward`] has to be next.
+    fn follow(&mut self, count: u16, now: impl Fn(u16) -> Option<u16>) {
+        let old = usize::from(self.count).min(self.ring.len());
+        if old != 0 {
+            // From the song after the current one once around: those that the listener went back
+            // over, those still to come, those played before, and at last the current one.
+            self.ring[..old].rotate_left((usize::from(self.at) + 1) % old);
+        }
+        let (ahead, current) = (usize::from(self.ahead), old.saturating_sub(1));
+        let path = current - usize::from(self.played.saturating_sub(1)).min(current);
+        let mut there = [0_u32; MAX_SONGS as usize / 32];
+        // How many songs are left: of all, of those to go over again, of those played before.
+        let (mut kept, mut again, mut before, mut stays) = (0, 0, 0, false);
+        for step in 0..old {
+            let Some(song) = now(self.ring[step]).filter(|song| *song < count) else {
+                continue;
+            };
+            let (word, bit) = (usize::from(song / 32), 1 << (song % 32));
+            if there[word] & bit != 0 {
+                continue; // Every song is in the ring once, whatever `now` says.
+            }
+            there[word] |= bit;
+            self.ring[kept] = song;
+            kept += 1;
+            again += usize::from(step < ahead);
+            before += u16::from((path..current).contains(&step));
+            stays = step == current;
+        }
+        // The new ones go to the front of those to come: the last of these is what played right
+        // before this round.
+        self.ring
+            .copy_within(again..kept, again + usize::from(count) - kept);
+        let new = (0..count).filter(|song| there[usize::from(song / 32)] & 1 << (song % 32) == 0);
+        for (place, song) in self.ring[again..].iter_mut().zip(new) {
+            *place = song;
+        }
+        self.count = count;
+        self.at = count.saturating_sub(1);
+        self.ahead = (again as u16).min(self.at);
+        self.played = before + u16::from(stays && self.played != 0);
     }
 
     /// A new round that starts with this song.

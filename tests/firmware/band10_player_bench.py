@@ -1961,20 +1961,61 @@ class Player(PlayerMachine):
         self.assertTrue(self.says('Tone 2'), self.show())
         self.finish()
 
-    def test_a_song_added_while_its_list_plays_waits_for_the_next_time(self):
+    def test_songs_leave_the_playlist_that_plays(self):
+        """Reported from the real band: three songs are on repeat, two of them are taken out, and still all
+        three went round until somebody tapped a song of the playlist.
+        """
+        h = self.session(songs=4, seconds=8)
+        for n in (1, 2, 3):
+            self.like(f'Tone {n}', 'Liked')
+        self.open_list('Liked')
+        self.press_order()
+        self.assertEqual(self.order_of(), 'Repeat all')
+        self.press('Tone 1')
+        self.until_heard(h)
+        for n in (1, 2):
+            self.wait(900)
+            self.go(SONG)
+            self.assertTrue(self.says(f'Tone {n}'), self.show())
+            self.press('Liked')
+            self.until_heard(h, ms=1500)
+            self.assertTrue(self.says(f'Tone {n + 1}'), self.show())
+            self.go(PLAYER)
+            self.assertTrue(self.says(f'Tone {n + 1}', 'Playing', 'Liked'), self.show())
+        self.played.clear()
+        self.until(lambda: len(self.names()) >= 2, 20000, 'the last song once more')
+        self.assertEqual(self.names(), [3, 3])
+        self.open_list('Liked')
+        self.assertEqual(self.tones_shown(), ['Tone 3'])
+        # Without any song left the music ends. This one is on the band all the same.
+        self.go(PLAYER)
+        self.press('/heart.bin')
+        self.wait(1000)
+        self.assertTrue(self.says('Tone 3', 'Library') and not self.says('Playing'), self.show())
+        self.assertEqual(h.stream, 'open')
+        self.play_pause()
+        self.until_heard(h)
+        self.press('/next.bin')
+        self.until_heard(h)
+        self.assertTrue(self.says('Tone 4', 'Playing'), self.show())
+        self.finish()
+
+    def test_a_song_goes_out_of_a_playlist_that_does_not_play(self):
         h = self.session(songs=3, seconds=8)
-        self.like('Tone 1', 'Liked')
+        self.like('Tone 1', 'Liked', 'List 1')
+        self.like('Tone 2', 'Liked')
         self.open_list('Liked')
         self.press('Tone 1')
         self.until_heard(h)
+        since = len(h.heard)
+        self.wait(900)
         self.go(SONG)
-        self.press('Liked')
-        self.until_heard(h)
-        self.assertEqual(self.in_lists(), [])
+        self.press('List 1')
+        self.wait(1500)
+        self.assertEqual(self.in_lists(), ['Liked'])
         self.go(PLAYER)
-        self.assertTrue(
-            self.says('Tone 1', 'Playing'), 'taking it out of the list stopped it: ' + self.show()
-        )
+        self.assertTrue(self.says('Tone 1', 'Playing', 'Liked'), self.show())
+        self.assertLess(self.longest_pause(h, since - 1), 60)
         self.finish()
 
     def test_deleting_the_song_that_plays(self):
