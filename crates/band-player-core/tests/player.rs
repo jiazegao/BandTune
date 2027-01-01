@@ -832,6 +832,142 @@ fn shuffle_starts_again_with_a_new_library_and_when_it_is_switched_on() {
     }
 }
 
+/// The list as the songs' old numbers, None for a new one: where each old song is now.
+fn moved(old: u16, list: &[Option<u16>]) -> Vec<Option<u16>> {
+    let at = |song| list.iter().position(|other| *other == Some(song));
+    (0..old).map(|song| at(song).map(|at| at as u16)).collect()
+}
+
+/// Gives the player this list in place of the one it has.
+fn change(player: &mut Player, old: u16, list: &[Option<u16>]) -> Do {
+    let now = moved(old, list);
+    player.list_changed(list.len() as u16, |song| now[usize::from(song)])
+}
+
+#[test]
+fn a_song_plays_on_while_its_list_is_changed() {
+    // Songs around it are taken out, others come in, and all of them are sorted.
+    let lists: [(&[Option<u16>], u16); 5] = [
+        (&[Some(0), Some(2), Some(4)], 1),
+        (&[Some(2)], 0),
+        (&[Some(4), Some(3), Some(2), Some(1), Some(0)], 2),
+        (&[None, Some(0), None, Some(4), Some(2), None], 4),
+        (&[Some(0), Some(1), Some(2), Some(3), Some(4)], 2),
+    ];
+    for (list, at) in lists {
+        for order in ORDERS {
+            let mut player = playing(5, order, 2);
+            assert_eq!(change(&mut player, 5, list), Do::Nothing);
+            check(&player, State::Playing, Some(at), 0);
+            let last = list.len() as u16 - 1;
+            match order {
+                Order::RepeatOne => assert_eq!(player.coming(), Some(at)),
+                Order::InOrder if at == last => assert_eq!(player.coming(), None),
+                Order::InOrder | Order::RepeatAll => {
+                    assert_eq!(player.coming(), Some(if at == last { 0 } else { at + 1 }));
+                }
+                Order::Shuffle => assert!(player.coming() != Some(at) || last == 0),
+            }
+            // A paused one keeps its place.
+            let mut player = playing(5, order, 2);
+            player.toggle(61_000);
+            assert_eq!(change(&mut player, 5, list), Do::Nothing);
+            check(&player, State::Paused, Some(at), 61_000);
+            assert_eq!(player.toggle(0), start(at, 61_000));
+        }
+    }
+}
+
+#[test]
+fn the_next_song_takes_over_when_one_is_taken_out_of_its_list() {
+    for order in [Order::InOrder, Order::RepeatAll, Order::RepeatOne] {
+        for (song, list, next) in [
+            (1, &[Some(0), Some(2), Some(3)][..], 1),
+            // The one after it is gone as well.
+            (1, &[Some(0), Some(3)], 1),
+            // It was the last one.
+            (3, &[Some(0), Some(1), Some(2)], 0),
+            (2, &[Some(3), Some(0)], 0),
+            // Others have come in its place.
+            (0, &[None, None], 0),
+        ] {
+            let mut player = playing(4, order, song);
+            assert_eq!(change(&mut player, 4, list), start(next, 0));
+            check(&player, State::Playing, Some(next), 0);
+            // Silence stays silence, and Play begins with that song.
+            let mut player = playing(4, order, song);
+            player.toggle(30_000);
+            assert_eq!(change(&mut player, 4, list), Do::Stop);
+            check(&player, State::Stopped, Some(next), 0);
+            assert_eq!(player.toggle(0), start(next, 0));
+            player.stop();
+            let songs = list.len() as u16;
+            let others: Vec<_> = (0..songs).filter(|song| *song != next).map(Some).collect();
+            assert_eq!(change(&mut player, songs, &others), Do::Nothing);
+            assert_eq!(player.state(), State::Stopped);
+        }
+    }
+    // Nothing is left of the list.
+    for order in ORDERS {
+        let mut player = playing(3, order, 1);
+        assert_eq!(player.list_changed(0, |_| None), Do::Stop);
+        check(&player, State::Stopped, None, 0);
+        assert_eq!(player.next(), Do::Nothing);
+    }
+}
+
+#[test]
+fn a_changed_list_does_not_bring_back_what_the_shuffle_has_played() {
+    for seed in 0..500 {
+        let mut random = Random(seed);
+        let count = 2 + random.below(14) as u16;
+        let mut player = player(count, Order::Shuffle, seed as u32);
+        let mut heard = vec![song(player.toggle(0))];
+        heard.extend(listen(&mut player, random.below(u32::from(count)) as u16));
+        let current = *heard.last().unwrap();
+        // Some leave, some come, and the others change their places.
+        let mut list: Vec<_> = (0..count).map(Some).collect();
+        list.retain(|_| random.below(3) != 0);
+        list.extend((0..random.below(4)).map(|_| None));
+        if list.is_empty() {
+            list.push(Some(current));
+        }
+        for at in (1..list.len()).rev() {
+            list.swap(at, random.below(at as u32 + 1) as usize);
+        }
+        let now = moved(count, &list);
+        let answer = change(&mut player, count, &list);
+        let mut round: Vec<_> = heard
+            .iter()
+            .filter_map(|song| now[usize::from(*song)])
+            .collect();
+        let songs = list.len() as u16;
+        if let Some(at) = now[usize::from(current)] {
+            assert_eq!(answer, Do::Nothing);
+            assert_eq!(player.current(), Some(at));
+        } else if round.len() < list.len() {
+            round.push(song(answer));
+        } else {
+            round = vec![song(answer)];
+        }
+        // Back over what was heard of this round, and forth again.
+        let path = round.clone();
+        for back in path.iter().rev().skip(1) {
+            assert_eq!(player.previous(0), start(*back, 0), "seed {seed}");
+        }
+        for forth in path.iter().skip(1) {
+            assert_eq!(player.next(), start(*forth, 0), "seed {seed}");
+        }
+        // The round ends with the others, each once.
+        round.extend(listen(&mut player, songs - round.len() as u16));
+        assert_eq!(
+            sorted(&round),
+            (0..songs).collect::<Vec<_>>(),
+            "seed {seed}"
+        );
+    }
+}
+
 #[test]
 fn shuffled_orders_are_equally_likely() {
     // Neighbouring seeds, as a clock would give them.
@@ -962,6 +1098,62 @@ impl Model {
         self.new_round();
         let stops = self.state == State::Stopped && !silent;
         assert_eq!(answer, if stops { Do::Stop } else { Do::Nothing });
+    }
+
+    /// `after` is the player's current song after the change.
+    fn list_changed(&mut self, list: &[Option<u16>], after: Option<u16>, answer: Do) {
+        let (old, was) = (self.count, self.song);
+        let now = |song: u16| {
+            let at = list.iter().position(|other| *other == Some(song));
+            at.filter(|_| song < old).map(|at| at as u16)
+        };
+        self.count = list.len() as u16;
+        let shuffled = self.order == Order::Shuffle;
+        if !shuffled {
+            self.round.clear();
+        }
+        let before: Vec<_> = self.round.iter().take(self.at).copied().collect();
+        let at = before.into_iter().filter_map(now).count();
+        self.round = self.round.iter().copied().filter_map(now).collect();
+        self.before = self.before.and_then(now).filter(|_| shuffled);
+        self.at = at;
+        if let Some(song) = now(was) {
+            assert_eq!((answer, after), (Do::Nothing, Some(song)));
+            self.song = song;
+            return;
+        }
+        let silent = self.state == State::Stopped;
+        let Some(next) = after else {
+            assert_eq!(self.count, 0);
+            assert_eq!(answer, if silent { Do::Nothing } else { Do::Stop });
+            self.stopped();
+            self.song = 0;
+            return self.new_round();
+        };
+        if !shuffled {
+            let follows = (was..old).find_map(now).unwrap_or(0);
+            assert_eq!(next, follows);
+        } else if at < self.round.len() {
+            assert_eq!(next, self.round[at], "left the path");
+        } else if at < usize::from(self.count) {
+            assert!(!self.round.contains(&next), "repeated a song");
+            self.round.push(next);
+        } else {
+            let last = self.round.last().copied();
+            assert!(Some(next) != last || self.count == 1, "the same song twice");
+            (self.round, self.at, self.before) = (vec![next], 0, last);
+        }
+        self.song = next;
+        match self.state {
+            State::Playing => {
+                assert_eq!(answer, start(next, 0));
+                self.started(next, 0);
+            }
+            _ => {
+                assert_eq!(answer, if silent { Do::Nothing } else { Do::Stop });
+                self.stopped();
+            }
+        }
     }
 
     fn play(&mut self, picked: u16, answer: Do) {
@@ -1214,6 +1406,35 @@ fn random_library(random: &mut Random, old: Option<u16>) -> (u16, Option<u16>) {
     (count, current)
 }
 
+/// A list of so many songs after some changes: the old numbers, None for new songs.
+fn random_list(random: &mut Random, old: u16) -> Vec<Option<u16>> {
+    let mut list: Vec<_> = (0..old.min(512)).map(Some).collect();
+    let few = 1 + random.below(6);
+    match random.below(5) {
+        // One or a few are taken out, as with the heart or the ticks in the plugin.
+        0 | 1 => {
+            for _ in 0..few.min(list.len() as u32) {
+                list.remove(random.below(list.len() as u32) as usize);
+            }
+        }
+        2 => list.retain(|_| random.below(2) == 0),
+        3 => {
+            for _ in 0..few {
+                let at = random.below(list.len() as u32 + 1) as usize;
+                list.insert(at, None);
+            }
+        }
+        _ => {
+            for _ in 0..few.min(list.len() as u32) {
+                let song = list.remove(random.below(list.len() as u32) as usize);
+                list.insert(random.below(list.len() as u32 + 1) as usize, song);
+            }
+        }
+    }
+    list.truncate(512);
+    list
+}
+
 #[test]
 fn agrees_with_the_simple_rules_after_every_random_call() {
     const POSITIONS: [u32; 8] = [0, 1, 2_999, 3_000, 3_001, 59_999, 60_000, u32::MAX];
@@ -1339,7 +1560,13 @@ fn agrees_with_the_simple_rules_after_every_random_call() {
                     }
                     Do::Nothing
                 }
-                82..=87 => {
+                82..=84 => {
+                    let list = random_list(&mut random, model.count);
+                    let answer = change(&mut player, model.count, &list);
+                    model.list_changed(&list, player.current(), answer);
+                    answer
+                }
+                85..=87 => {
                     let answer = player.tick(now, position);
                     model.tick(time, position, answer);
                     answer

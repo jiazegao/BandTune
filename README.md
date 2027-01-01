@@ -80,7 +80,8 @@ purpose, so that neither the music nor the screen stutters.
 
 The plugin has three more pages. Every click counts at once, and the band shows the same.
 
-- **Playlists:** tick the songs that belong to a list, sort them, and choose the play order.
+- **Playlists:** tick the songs that belong to a list, sort them, and choose the play order. A list
+  that plays follows at once.
 - **Audio:** volume, quality, joint stereo, kept ready, and the sleep timer.
 - **Headphones:** the ones that the band is paired with. Connect, disconnect, unpair, or search for
   new ones.

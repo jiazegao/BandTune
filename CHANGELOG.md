@@ -8,6 +8,15 @@
 
 新增手环 11、手环 11 NFC、手环 10 Pro 和手环 9 Pro 的版本，已在模拟器中测试，尚未在真机上验证。
 
+## 1.1.2
+
+- A playlist that plays follows its changes at once, whether they are made on the band or in AstroBox:
+  songs that were added, taken out or moved. The song that plays goes on without a break. If it is
+  taken out itself, the next song of the playlist begins. Before, the playlist went on as it was until
+  a song was picked from it again.
+
+歌单正在播放时，在手环或 AstroBox 中添加、移除歌曲或调整顺序会立即生效，当前歌曲不会中断；如果移除的正是当前歌曲，则自动播放歌单中的下一首。此前需要重新从歌单中选择歌曲才会更新。
+
 ## 1.1.1
 
 - After the band's battery saver, BandTune said "Bluetooth is off" until the band was restarted. Now
