@@ -14,7 +14,9 @@ use std::fmt::Write as _;
 use band_player_core::icons::{HEAD, ICONS, ROW};
 use band_player_core::lists::Source;
 use band_player_core::player::Order;
-use band_player_core::scene::{Align, Area, HEIGHT, Item, Overflow, RIM, Scene, TOP, WIDTH};
+use band_player_core::scene::{
+    Align, Area, CORNER, HEIGHT, Item, Overflow, RIM, Scene, TOP, WIDTH,
+};
 use band_player_core::screens::{
     Device, Forget, Headphones, LIST_SONGS, Notice, Page, Playback, Playlist, SongText, View, draw,
 };
@@ -713,7 +715,7 @@ fn item(out: &mut String, scene: &Scene, item: &Item) {
 /// The panel as an SVG element, with the page scrolled down by `scroll`.
 fn panel(scene: &Scene, scroll: i16) -> String {
     let mut out = format!(
-        r##"<clipPath id="c"><rect width="{WIDTH}" height="{HEIGHT}" rx="106"/></clipPath><g clip-path="url(#c)"><rect width="{WIDTH}" height="{HEIGHT}"/>"##
+        r##"<clipPath id="c"><rect width="{WIDTH}" height="{HEIGHT}" rx="{CORNER}"/></clipPath><g clip-path="url(#c)"><rect width="{WIDTH}" height="{HEIGHT}"/>"##
     );
     let view = HEIGHT - TOP;
     let _ = write!(
@@ -725,20 +727,28 @@ fn panel(scene: &Scene, scroll: i16) -> String {
     }
     out.push_str("</svg>");
     // The firmware's clock runs along the round end.
+    let half = WIDTH / 2;
     for (letter, turn) in "08:06".chars().zip([-19, -9, 0, 9, 19]) {
+        if half != CORNER {
+            break;
+        }
         let _ = write!(
             out,
-            r##"<text x="106" y="25" font-size="22" fill="#ddd" text-anchor="middle" transform="rotate({turn} 106 106)" {FONT}>{letter}</text>"##
+            r##"<text x="{half}" y="25" font-size="22" fill="#ddd" text-anchor="middle" transform="rotate({turn} {half} {half})" {FONT}>{letter}</text>"##
         );
     }
     let _ = write!(
         out,
-        r##"<text x="106" y="61.5" font-size="26" fill="#fff" stroke="#fff" stroke-width=".5" text-anchor="middle" {FONT}>{}</text></g>"##,
+        r##"<text x="{half}" y="{}" font-size="26" fill="#fff" stroke="#fff" stroke-width=".5" text-anchor="middle" {FONT}>{}</text></g>"##,
+        f32::from(TOP) - 6.5,
         escape(scene.title())
     );
     let _ = write!(
         out,
-        r##"<rect x=".5" y=".5" width="211" height="519" rx="105.5" fill="none" stroke="#555"/>"##
+        r##"<rect x=".5" y=".5" width="{}" height="{}" rx="{}" fill="none" stroke="#555"/>"##,
+        WIDTH - 1,
+        HEIGHT - 1,
+        f32::from(CORNER) - 0.5
     );
     out
 }
@@ -761,7 +771,7 @@ fn sheet(panels: &[(String, String)], columns: usize) -> String {
         let _ = write!(
             out,
             r##"<text x="{}" y="{}" font-size="14" fill="#aaa" text-anchor="middle" {FONT}>{}</text><svg x="{x}" y="{y}" width="{WIDTH}" height="{HEIGHT}">{panel}</svg>"##,
-            x + 106,
+            x + WIDTH as usize / 2,
             y - 10,
             escape(caption)
         );

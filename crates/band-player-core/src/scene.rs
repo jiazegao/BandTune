@@ -7,12 +7,26 @@
 
 use core::fmt::{self, Write};
 
-/// The panel of the Band 10 in pixels. Its ends are round: a capsule.
-pub const WIDTH: i16 = 212;
-pub const HEIGHT: i16 = 520;
+/// The panel in pixels, and the radius of its corners. That of the Band 10 is a capsule; the
+/// feature `wide` is for the broad one of the Band 9 Pro and the Band 10 Pro.
+#[cfg(not(feature = "wide"))]
+mod panel {
+    pub const WIDTH: i16 = 212;
+    pub const HEIGHT: i16 = 520;
+    pub const CORNER: i16 = WIDTH / 2;
+    pub const TOP: i16 = 68;
+}
+#[cfg(feature = "wide")]
+mod panel {
+    pub const WIDTH: i16 = 336;
+    pub const HEIGHT: i16 = 480;
+    pub const CORNER: i16 = 48;
+    pub const TOP: i16 = 66;
+}
+pub use panel::{CORNER, HEIGHT, WIDTH};
 /// The firmware draws the clock and the page title above this line. A scene
 /// starts here and scrolls when it is taller than the rest of the panel.
-pub const TOP: i16 = 68;
+pub const TOP: i16 = panel::TOP;
 
 pub const MAX_ITEMS: usize = 96;
 pub const TEXT_BYTES: usize = 3072;

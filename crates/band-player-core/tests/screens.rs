@@ -8,7 +8,9 @@ mod preview;
 use band_player_core::icons::{ICONS, Icon};
 use band_player_core::lists::Source;
 use band_player_core::player::Order;
-use band_player_core::scene::{Align, Area, HEIGHT, Item, NONE, Overflow, Scene, TOP, WIDTH};
+use band_player_core::scene::{
+    Align, Area, CORNER, HEIGHT, Item, NONE, Overflow, Scene, TOP, WIDTH,
+};
 use band_player_core::screens::{
     Action, Forget, Headphones, LIST_SONGS, Notice, PAGE_NUMBERS, Page, Playback, SOURCE, View,
     draw,
@@ -149,22 +151,18 @@ fn is_name(view: &View, text: &str) -> bool {
 
 /// Whether a rectangle with round corners lies inside the panel, when `y` is
 /// where its top is on the panel.
-fn in_capsule(area: Area, radius: i16, y: i16) -> bool {
-    let (half, radius) = (WIDTH as f32 / 2.0, f32::from(radius));
+fn in_panel(area: Area, radius: i16, y: i16) -> bool {
+    let [wide, high, round, radius] = [WIDTH, HEIGHT, CORNER, radius].map(f32::from);
     let xs = [area.x, area.right()].map(f32::from);
     let ys = [y, y + area.h].map(f32::from);
+    // How far the middle of its corner is outside the middle of the panel's corner next to it.
+    let beyond = |at: f32, size: f32| {
+        let (near, far) = (round - at - radius, at - radius - (size - round));
+        near.max(far).max(0.0)
+    };
     let corner = |x: f32, y: f32| {
-        // The middle of the corner, seen from the middle of the round end.
-        let x = (x - half).abs() - radius;
-        let end = f32::from(HEIGHT) - half;
-        let y = if y < half + radius {
-            half - y - radius
-        } else if y > end - radius {
-            y - end - radius
-        } else {
-            0.0
-        };
-        x.hypot(y.max(0.0)) + radius <= half + 0.01
+        let inside = x >= 0.0 && x <= wide && y >= 0.0 && y <= high;
+        inside && beyond(x, wide).hypot(beyond(y, high)) + radius <= round + 0.01
     };
     xs.into_iter().all(|x| ys.into_iter().all(|y| corner(x, y)))
 }
@@ -415,7 +413,7 @@ fn every_page_has_a_number_the_band_knows() {
 }
 
 #[test]
-fn the_player_lies_inside_the_round_panel() {
+fn the_player_lies_inside_the_panel() {
     every(|place, page, _, scene| {
         if page != Page::Player {
             return;
@@ -428,13 +426,13 @@ fn the_player_lies_inside_the_round_panel() {
                 Item::Image { area, .. } => (area, 22),
                 Item::Text { area, .. } => (area, 0),
             };
-            assert!(in_capsule(area, radius, TOP + area.y), "{place}: {item:?}");
+            assert!(in_panel(area, radius, TOP + area.y), "{place}: {item:?}");
         }
     });
 }
 
 #[test]
-fn everything_can_be_scrolled_into_the_round_panel() {
+fn everything_can_be_scrolled_into_the_panel() {
     every(|place, _, _, scene| {
         for item in scene.items() {
             let radius = match *item {
@@ -445,7 +443,7 @@ fn everything_can_be_scrolled_into_the_round_panel() {
             for part in ink(scene, item) {
                 // Up as far as the page scrolls, but not under the title.
                 let up = scroll(scene).min(part.y);
-                let seen = |up| in_capsule(part, radius, TOP + part.y - up);
+                let seen = |up| in_panel(part, radius, TOP + part.y - up);
                 assert!(seen(0) || seen(up / 2) || seen(up), "{place}: {item:?}");
             }
         }
@@ -861,6 +859,9 @@ fn colors(scene: &Scene, w: i16) -> Vec<u32> {
 #[test]
 fn the_scales_follow_volume_and_time() {
     let mut view = state("playing");
+    // 176 pixels on the capsule: ten steps with gaps of 4, and a line every 8.
+    let room = WIDTH - 36;
+    let (step, all_lines) = ((room + 4) / 10 - 4, usize::from(room as u16 / 8));
     for (percent, steps) in [
         (0, 0),
         (1, 1),
@@ -871,17 +872,23 @@ fn the_scales_follow_volume_and_time() {
         (100, 10),
     ] {
         view.volume = Some(percent);
-        let steps_on = colors(&page(Page::Sound, &view), 14);
+        let steps_on = colors(&page(Page::Sound, &view), step);
         assert_eq!(steps_on.len(), 10);
         let off = steps_on.iter().filter(|color| **color == 0x423d35).count();
         assert_eq!(10 - off, steps, "{percent}%");
     }
-    for (seconds, lines) in [(0, 0), (1, 1), (145, 10), (290, 21), (291, 22)] {
+    for (seconds, lines) in [
+        (0, 0),
+        (1, 1),
+        (145, all_lines * 145 / 291),
+        (290, all_lines - 1),
+        (291, all_lines),
+    ] {
         view.position_ms = seconds * 1000;
         let all = colors(&page(Page::Time, &view), 5);
-        assert_eq!(all.len(), 22);
+        assert_eq!(all.len(), all_lines);
         let off = all.iter().filter(|color| **color == 0x423d35).count();
-        assert_eq!(22 - off, lines, "{seconds} s");
+        assert_eq!(all_lines - off, lines, "{seconds} s");
     }
 }
 

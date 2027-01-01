@@ -10,7 +10,7 @@ use core::fmt::{self, Display, Formatter};
 use crate::icons::{ICONS, Icon};
 use crate::lists::{PLAYLISTS, Source};
 use crate::player::Order;
-use crate::scene::{Align, Area, NONE, Overflow, Scene, WIDTH};
+use crate::scene::{Align, Area, CORNER, NONE, Overflow, Scene, WIDTH};
 
 /// What a page shows. Its number is its place on the band: a page only opens pages with a higher
 /// number, or goes back to 0.
@@ -561,7 +561,62 @@ const TEXT: i16 = WIDTH - 2 * MARGIN;
 const INSET: i16 = 18;
 const INNER: i16 = WIDTH - 2 * INSET;
 /// Room below a long page, to scroll its last card out of the round end.
-const END: i16 = 64;
+const END: i16 = CORNER * 2 / 3 - 6;
+
+/// Where things are that need another place on the broad panel. First the capsule.
+#[cfg(not(feature = "wide"))]
+mod place {
+    use super::{Area, HALF};
+    /// The tile of a playlist is half as wide as the panel. Its height, then in it the icon,
+    /// and the left end, the middle and the width of the number of songs and of the name.
+    pub const TILE: i16 = 74;
+    pub const TILE_ICON: (i16, i16) = (10, 7);
+    pub const TILE_COUNT: (i16, i16, i16) = (43, 24, HALF - 43 - 12);
+    pub const TILE_NAME: (i16, i16, i16) = (14, 54, HALF - 18);
+    /// The page of the player, from the top down. The song stands below its cover.
+    pub const COVER: Area = Area::new(8, 8, 130, 130);
+    /// Like, play order and sound, and the card that holds them: one below the other.
+    pub const SWITCHES: Area = Area::new(146, 0, 58, 148);
+    pub const SWITCH: [Area; 3] = [
+        Area::new(146, 0, 58, 48),
+        Area::new(146, 50, 58, 48),
+        Area::new(146, 100, 58, 48),
+    ];
+    pub const SONG: Area = Area::new(8, 153, 196, 64);
+    pub const TIME: Area = Area::new(8, 222, 196, 52);
+    /// Back, play, on.
+    pub const BUTTONS: [Area; 3] = [
+        Area::new(8, 288, 60, 60),
+        Area::new(68, 280, 76, 76),
+        Area::new(144, 288, 60, 60),
+    ];
+    pub const LIST: Area = Area::new(46, 370, 120, 50);
+}
+/// The broad panel: a tile is one line, and a song stands beside its cover with the three icons
+/// below it.
+#[cfg(feature = "wide")]
+mod place {
+    use super::{Area, HALF};
+    pub const TILE: i16 = 58;
+    pub const TILE_ICON: (i16, i16) = (10, 13);
+    pub const TILE_COUNT: (i16, i16, i16) = (108, 29, HALF - 108 - 10);
+    pub const TILE_NAME: (i16, i16, i16) = (47, 29, 61);
+    pub const COVER: Area = Area::new(8, 8, 130, 130);
+    pub const SWITCHES: Area = Area::new(146, 80, 182, 58);
+    pub const SWITCH: [Area; 3] = [
+        Area::new(147, 80, 60, 58),
+        Area::new(207, 80, 60, 58),
+        Area::new(267, 80, 60, 58),
+    ];
+    pub const SONG: Area = Area::new(146, 8, 182, 66);
+    pub const TIME: Area = Area::new(8, 154, 320, 52);
+    pub const BUTTONS: [Area; 3] = [
+        Area::new(44, 230, 64, 64),
+        Area::new(128, 222, 80, 80),
+        Area::new(228, 230, 64, 64),
+    ];
+    pub const LIST: Area = Area::new(88, 324, 160, 54);
+}
 
 /// Milliseconds as 1:08, from an hour on as 1:02:33.
 struct Time(u32);
@@ -601,8 +656,9 @@ struct Report(&'static str, Option<i32>);
 impl Report {
     /// How many lines of [`TEXT`] it takes in small letters.
     fn lines(&self) -> i16 {
-        // The band rounds each letter to whole pixels, so a line may hold a little less.
-        const ROOM: i16 = TEXT - TEXT / 24;
+        // The band rounds each letter to whole pixels, so a line may hold a little less. In a
+        // long line there are more of them.
+        const ROOM: i16 = TEXT - TEXT / 8 * TEXT / 550;
         let (mut lines, mut x) = (1, 0);
         for byte in self.0.bytes() {
             let letter = match byte {
@@ -950,7 +1006,8 @@ impl<'a> Pen<'a> {
         let card = Area::new(68, y, WIDTH - SIDE - 68, 68);
         let player = Action::Open(Page::Player).code();
         self.scene.rect(card, ROUND, CARD, player);
-        let (high, low) = ((79, y + 21, 125), (79, y + 48, 125));
+        let w = card.w - 11;
+        let (high, low) = ((79, y + 21, w), (79, y + 48, w));
         let Some(song) = view.song else {
             let (all, (count, songs)) = (self.say(Word::PlayAll), self.songs(view.song_count));
             self.text(high, SONG, WHITE, Align::Left, &all);
@@ -984,19 +1041,20 @@ impl<'a> Pen<'a> {
         let top = self.y;
         for (number, ((list, icon), color)) in (0_u8..).zip(tiles) {
             let x = if number % 2 == 0 { SIDE } else { RIGHT };
-            let area = Area::new(x, top + i16::from(number / 2) * (74 + GAP), HALF, 74);
+            let y = top + i16::from(number / 2) * (place::TILE + GAP);
+            let area = Area::new(x, y, HALF, place::TILE);
             let plays = self.view.queue == Source::Playlist(number);
             let colors = (color, if plays { BLUE } else { 0 });
             self.scene
                 .framed(area, ROUND, colors, Action::Show(number).code());
             let (count, name) = (list.count, self.say(list_name(number)));
-            let high = (x + 43, area.y + 24, HALF - 43 - 12);
-            self.text(high, SMALL, WHITE, Align::Right, &count);
-            let low = (x + 14, area.y + 54, HALF - 18);
-            self.text(low, SMALL, WHITE, Align::Left, &name);
-            self.icon(Area::new(x + 10, area.y + 7, 32, 32), icon, NONE);
+            let at = |(left, middle, w)| (x + left, y + middle, w);
+            self.text(at(place::TILE_COUNT), SMALL, WHITE, Align::Right, &count);
+            self.text(at(place::TILE_NAME), SMALL, WHITE, Align::Left, &name);
+            let (left, down) = place::TILE_ICON;
+            self.icon(Area::new(x + left, y + down, 32, 32), icon, NONE);
         }
-        self.y = top + 2 * (74 + GAP);
+        self.y = top + 2 * (place::TILE + GAP);
     }
 
     /// One playlist.
@@ -1072,7 +1130,8 @@ impl<'a> Pen<'a> {
         }
         let (here, all) = (view.first / shown + 1, view.list_count.div_ceil(shown));
         let text = format_args!("{here}/{all}");
-        self.text((70, y + 26, 72), SMALL, GREY, Align::Center, &text);
+        let line = (SIDE + 62, y + 26, WIDE - 2 * 62);
+        self.text(line, SMALL, GREY, Align::Center, &text);
         self.y += 52 + GAP;
     }
 
@@ -1090,26 +1149,26 @@ impl<'a> Pen<'a> {
 
         // Black on black: the scale and the times are one button.
         let time = Action::Open(Page::Time).code();
-        let area = Area::new(SIDE, 222, WIDE, 52);
+        let area = place::TIME;
         self.scene.rect(area, 16, BLACK, time);
         let (position, length) = (view.position_ms / 1000, view.length_ms / 1000);
-        let track = Area::new(INSET, 232, INNER, 6);
+        let track = Area::new(INSET, area.y + 10, INNER, 6);
         self.scene.rect(track, 3, TRACK, NONE);
-        let (mut done, mut knob) = (track, Area::new(0, 228, 14, 14));
+        let (mut done, mut knob) = (track, Area::new(0, area.y + 6, 14, 14));
         done.w = share(position, length, track.w).max(track.h);
         knob.x = track.x + share(position, length, track.w - knob.w);
         self.scene.rect(done, 3, AMBER, NONE);
         self.scene.rect(knob, 7, WHITE, NONE);
         let (position, length) = (Time(view.position_ms), Time(view.length_ms));
-        let half = INNER / 2;
-        self.text((INSET, 259, half), SMALL, WHITE, Align::Left, &position);
-        let right = (INSET + half, 259, half);
+        let (half, low) = (INNER / 2, area.y + 37);
+        self.text((INSET, low, half), SMALL, WHITE, Align::Left, &position);
+        let right = (INSET + half, low, half);
         self.text(right, SMALL, GREY, Align::Right, &length);
 
-        let (left, right) = (Area::new(SIDE, 288, 60, 60), Area::new(144, 288, 60, 60));
+        let [left, round, right] = place::BUTTONS;
         self.icon(left, Icon::Previous, Action::Previous.code());
-        let round = Area::new(68, 280, 76, 76);
-        self.scene.rect(round, 38, AMBER, Action::Toggle.code());
+        self.scene
+            .rect(round, round.h / 2, AMBER, Action::Toggle.code());
         let play = if self.plays() {
             Icon::Pause
         } else {
@@ -1118,7 +1177,6 @@ impl<'a> Pen<'a> {
         self.icon(round, play, NONE);
         self.icon(right, Icon::Next, Action::Next.code());
         // The list that plays, by its name and in its color, and the way to it.
-        let area = Area::new(46, 370, 120, 50);
         let (name, color, open) = match view.queue {
             Source::Local => (Word::Library, CARD, Action::Open(Page::Library)),
             Source::Playlist(list) => (
@@ -1127,13 +1185,13 @@ impl<'a> Pen<'a> {
                 Action::Show(list),
             ),
         };
-        self.colored_pill(area, color, self.say(name), true, open);
+        self.colored_pill(place::LIST, color, self.say(name), true, open);
     }
 
     /// The song's cover on the left. Both items are always there: then the ones after them
     /// keep their places, and the device keeps their widgets.
     fn cover(&mut self, details: u32) {
-        let area = Area::new(SIDE, 8, 130, 130);
+        let area = place::COVER;
         let card = if self.view.cover.is_some() {
             BLACK
         } else {
@@ -1146,23 +1204,23 @@ impl<'a> Pen<'a> {
         }
     }
 
-    /// Like, play order and sound in one column beside the cover.
+    /// Like, play order and sound beside the cover.
     fn switches(&mut self) {
         let view = self.view;
-        let column = Area::new(146, 0, 58, 148);
-        self.scene.rect(column, 29, CARD, NONE);
+        self.scene.rect(place::SWITCHES, 29, CARD, NONE);
         let (heart, like) = match view.song {
             None => (Icon::HeartOff, NONE),
             Some(_) if view.playlists[0].holds => (Icon::Heart, Action::Remove(0).code()),
             Some(_) => (Icon::HeartOff, Action::Add(0).code()),
         };
         let sound = Action::Open(Page::Sound).code();
-        for (y, icon, action) in [
-            (0, heart, like),
-            (50, order_icon(view.order), Action::Order.code()),
-            (100, self.headphones_icon(), sound),
-        ] {
-            self.icon(Area::new(column.x, y, column.w, 48), icon, action);
+        let switches = [
+            (heart, like),
+            (order_icon(view.order), Action::Order.code()),
+            (self.headphones_icon(), sound),
+        ];
+        for (area, (icon, action)) in place::SWITCH.into_iter().zip(switches) {
+            self.icon(area, icon, action);
         }
     }
 
@@ -1174,9 +1232,10 @@ impl<'a> Pen<'a> {
             Some((_, _, true)) => (CARD, Action::Open(Page::Headphones).code()),
             _ => (BLACK, details),
         };
-        let area = Area::new(SIDE, 153, WIDE, 64);
+        let area = place::SONG;
         self.scene.rect(area, 20, card, action);
-        let (high, low) = ((INSET, 171, INNER), (INSET, 201, INNER));
+        let (x, w) = (area.x + INSET - SIDE, area.w - 2 * (INSET - SIDE));
+        let (high, low) = ((x, area.y + 18, w), (x, area.y + 48, w));
         if let Some(song) = view.song {
             self.headline(high, NORMAL, self.title(song));
         } else {
@@ -1219,9 +1278,11 @@ impl<'a> Pen<'a> {
             };
             let area = Area::new(SIDE, self.y, WIDE, 54);
             self.scene.rect(area, ROUND, color, action.code());
-            let (name, line) = (self.say(list_name(number)), (SIDE + 16, self.y + 27, 124));
+            let line = (SIDE + 16, self.y + 27, WIDE - 72);
+            let name = self.say(list_name(number));
             self.text(line, SONG, WHITE, Align::Left, &name);
-            self.icon(Area::new(160, self.y + 11, 32, 32), mark, NONE);
+            let right = area.right() - 12 - 32;
+            self.icon(Area::new(right, self.y + 11, 32, 32), mark, NONE);
             self.y += area.h + GAP;
         }
         self.y += 10;
@@ -1251,7 +1312,7 @@ impl<'a> Pen<'a> {
             self.text(line, SMALL, GREY, Align::Left, &left);
         }
         // A scale like on a tape deck.
-        const LINES: i16 = 22;
+        const LINES: i16 = INNER / 8;
         let done = share(position / 1000, length / 1000, LINES);
         for number in 0..LINES {
             let color = if number < done { AMBER } else { TRACK };
@@ -1301,6 +1362,7 @@ impl<'a> Pen<'a> {
         }
         // A staircase; its last steps are the loud ones.
         const STEPS: i16 = 10;
+        const STEP: i16 = (INNER + 4) / STEPS;
         let level = share(volume.unwrap_or(0), 100, STEPS);
         for step in 0..STEPS {
             let color = match step {
@@ -1309,7 +1371,7 @@ impl<'a> Pen<'a> {
                 _ => AMBER,
             };
             let high = 10 + 5 * step;
-            let area = Area::new(INSET + step * 18, 138 - high, 14, high);
+            let area = Area::new(INSET + step * STEP, 138 - high, STEP - 4, high);
             self.scene.rect(area, 4, color, NONE);
         }
         let quieter = volume.is_some_and(|percent| percent > 0);
