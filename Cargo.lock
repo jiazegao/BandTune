@@ -22,22 +22,22 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "band-player-core"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "band-upload"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "band-player-core",
 ]
 
 [[package]]
 name = "band10-firmware"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "bandtune-plugin"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "phone",
  "wit-bindgen",
@@ -55,14 +55,14 @@ version = "0.2.1"
 
 [[package]]
 name = "canopus-bluetooth-audio-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "nanomp3",
 ]
 
 [[package]]
 name = "canopus-bluetooth-audio-device"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "band-player-core",
  "band-upload",
@@ -305,7 +305,7 @@ version = "0.1.1-canopus.1"
 
 [[package]]
 name = "phone"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "band-player-core",
  "band-upload",

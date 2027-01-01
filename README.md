@@ -26,6 +26,7 @@ BandTune has nothing to do with Xiaomi or Apple. Use it at your own risk.
 - Connects to headphones it knows as soon as you press play
 - Remembers the song, the place in it and all settings, also after a restart or an update
 - Takes new songs from AstroBox and deletes old ones, even while music plays
+- Lets you fill and sort playlists, set up the sound and choose headphones in AstroBox as well
 - Speaks English and Chinese, whichever the band is set to
 
 ## What you need
@@ -59,6 +60,17 @@ and appear in the library. Ticked songs can be deleted there, many at once.
 Sending is fastest while the band's screen is off and no music plays. Otherwise it is slowed down on
 purpose, so that neither the music nor the screen stutters.
 
+## Set it up from AstroBox
+
+The plugin has three more pages. Every click counts at once, and the band shows the same.
+
+- **Playlists:** tick the songs that belong to a list, sort them, and choose the play order.
+- **Audio:** volume, quality, joint stereo, kept ready, and the sleep timer.
+- **Headphones:** the ones that the band is paired with. Connect, disconnect, unpair, or search for
+  new ones.
+
+They follow the band for a minute after your last click, and then leave it alone to save its battery.
+
 ## Good to know
 
 - **Only one module can play over Bluetooth.** If another one is active, BandTune leaves everything
@@ -72,8 +84,9 @@ purpose, so that neither the music nor the screen stutters.
 
 ## What it changes on the band
 
-Until you open BandTune for the first time after a restart, there is only its icon in the app list.
-From then on it changes the following, in memory only. A restart of the band undoes all of it.
+After a restart there is only BandTune's icon in the app list, until you open the app, or one of the
+pages Playlists, Audio and Headphones in the plugin. From then on it changes the following, in memory
+only. A restart of the band undoes all of it.
 
 - **Pairing:** the firmware turns away every device but your phone. BandTune accepts the headphones
   that you chose, and passes everything else on to the firmware.

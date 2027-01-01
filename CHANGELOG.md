@@ -1,5 +1,22 @@
 # Changes
 
+## 1.1.0
+
+The AstroBox plugin can do everything now that the pages on the band can set up. It has three new
+pages for that:
+
+- **Playlists:** choose the songs of a list with ticks, sort them, and set the play order of every
+  list. Sorting is only possible here.
+- **Audio:** volume, quality, joint stereo, kept ready, and the sleep timer.
+- **Headphones:** see those that the band is paired with, connect, disconnect, change over from one
+  to the other, search for new ones, and unpair.
+
+What the band shows and what the plugin shows is always the same, and all of it works while music
+plays or a song is being sent. Songs can still be sent if only one of the two is new: the plugin
+then says which one to update.
+
+AstroBox 插件新增“歌单”、“音频”和“耳机”三个页面，手环上的设置现在都可以在 AstroBox 中完成：选择歌曲并调整顺序，设置播放顺序、音量、音质、联合立体声、耳机预存和定时关闭，查看已配对的耳机，连接、切换、搜索或删除配对。播放音乐或传歌时也可以使用。
+
 ## 1.0.1
 
 - The button at the bottom of the player names the playlist that plays and leads to it. While all
