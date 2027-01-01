@@ -189,8 +189,19 @@ pub fn lvgl_free_picture_memory() -> u32 {
 pub(crate) mod drawing {
     use core::ffi::{c_char, c_void};
 
-    use super::super::screen::{Object, is_widget, scrolled, set_text};
+    use super::super::screen::{Object, add_flag, is_widget, scrolled, set_text};
     use crate::fw;
+
+    /// `lv_obj_delete`. The one that is known for this band does not clear the place on the
+    /// screen, so the widget is hidden first. The Supervisor does the same.
+    ///
+    /// # Safety
+    /// Only on the UI task, with live objects.
+    pub unsafe fn delete(object: *mut Object) {
+        const HIDDEN: u32 = 1;
+        unsafe { add_flag(object, HIDDEN) };
+        call!(DELETE, unsafe extern "C" fn(*mut Object), object)
+    }
 
     /// Takes the band's theme off a new widget.
     ///

@@ -39,8 +39,6 @@ macro_rules! functions {
 }
 
 functions! {
-    /// `lv_obj_delete`.
-    fn delete(object: *mut Object) = DELETE;
     /// `lv_obj_add_flag`.
     fn add_flag(object: *mut Object, flags: u32) = ADD_FLAG;
     /// `lv_obj_remove_flag`.

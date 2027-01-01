@@ -186,6 +186,14 @@ pub(crate) mod drawing {
     use super::super::screen::{Object, child, children, is, scrolled, set_style, set_text};
     use crate::{Kind, fw, memory_word};
 
+    /// `lv_obj_delete`.
+    ///
+    /// # Safety
+    /// Only on the UI task, with live objects.
+    pub unsafe fn delete(object: *mut Object) {
+        call!(DELETE, unsafe extern "C" fn(*mut Object), object)
+    }
+
     /// Takes the band's theme off a new widget: padding, gaps, fill, border and round corners.
     ///
     /// # Safety
