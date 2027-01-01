@@ -4,8 +4,8 @@
 use core::ffi::CStr;
 use core::fmt::Write;
 
+use crate::band::*;
 use band_player_core::icons::{self, APP_HEAD, APP_SIZE, ICONS, ROW};
-use band10_firmware::*;
 
 use super::files::write_all;
 

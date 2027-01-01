@@ -1,17 +1,18 @@
 //! The functions of firmware 3.1.33 that the player needs: Bluetooth, files, clock, drivers,
-//! tasks and the touch chip.
+//! tasks and the touch chip, and in [`screen`] the ones it draws with.
 //!
 //! Ask [`is_this_firmware`] first. On any other firmware these addresses hold something
 //! else. Callbacks that are published here stay until the band restarts.
 //!
 //! The form follows `canopus-target-private` of Canopus (AGPL-3.0), which has such a layer for
-//! other bands. Unlike that one, this has nothing for the screen: pages come from Canopus.
+//! other bands.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(non_camel_case_types)]
 #![allow(clippy::missing_safety_doc)]
 
 mod addresses;
+pub mod screen;
 
 use addresses as fw;
 use core::cell::UnsafeCell;

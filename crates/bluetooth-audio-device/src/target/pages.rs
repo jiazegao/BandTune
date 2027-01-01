@@ -24,7 +24,8 @@ use core::sync::atomic::{
 use band_player_core::scene::Scene;
 use canopus_abi::*;
 
-use super::gfx::{self, Canvas, firmware, firmware::Object};
+use super::gfx::{self, Canvas};
+use crate::band::screen::{self as firmware, Object};
 
 /// What the app supplies. Every call comes on the UI task and must return quickly.
 pub struct App {

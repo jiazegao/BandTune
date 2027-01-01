@@ -7,6 +7,7 @@
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
+use crate::band::{TouchReport, touch_report};
 use band_player_core::lists::{PLAYLISTS, Playlists, SOURCES, Source, on_band};
 use band_player_core::player::{Order, State};
 use band_player_core::scene::Scene;
@@ -15,7 +16,6 @@ use band_player_core::screens::{
     Playlist, SongText, View,
 };
 use band_upload::wire::{MOST_MARKS, Marks, Trouble};
-use band10_firmware::{TouchReport, touch_report};
 use canopus_abi::{CanopusContext, ContextV1, LOCALE_ZH_CN, LOCALE_ZH_TW, SVC_TIME, services_has};
 use canopus_bluetooth_audio_core::{
     ConnectionState, Peer, ScanState, StreamState, avrcp::absolute_to_percent, device_key,

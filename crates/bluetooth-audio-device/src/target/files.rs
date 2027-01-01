@@ -6,7 +6,7 @@
 
 use core::ffi::CStr;
 
-use band10_firmware::*;
+use crate::band::*;
 
 pub const FOLDER: &CStr = c"/data/band_player";
 pub const SETTINGS: &CStr = c"/data/band_player/settings.bin";

@@ -6,7 +6,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
 };
 
-use band10_firmware::*;
+use crate::band::*;
 use canopus_bluetooth_audio_core::{
     audio_input::{STATE_BUFFERING, STATE_DRAINING, STATE_PLAYING},
     media::{

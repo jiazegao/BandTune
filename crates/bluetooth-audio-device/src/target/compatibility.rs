@@ -2,7 +2,7 @@
 //! receive capability. Target backends own addresses and the writable seam;
 //! this module owns installation and packet policy.
 
-use band10_firmware::{bt_gap_install_receive_hook, bt_gap_stock_receive};
+use crate::band::{bt_gap_install_receive_hook, bt_gap_stock_receive};
 use canopus_bluetooth_audio_core::compatibility::strip_l2cap_mhdt_option_any_cid;
 
 use super::runtime::{ERR_HCI_POLICY, FLAG_HCI_COMPAT_HIT, FLAG_HCI_COMPAT_INSTALLED, flag_set};
@@ -33,7 +33,7 @@ extern "C" fn hci_receive_compatibility(
 
 /// Whether another module already sits in the receive path. Changes nothing.
 pub fn taken() -> bool {
-    unsafe { band10_firmware::bt_gap_receive_taken(hci_receive_compatibility) }
+    unsafe { crate::band::bt_gap_receive_taken(hci_receive_compatibility) }
 }
 
 /// Installs the target's raw-H4 receive seam. mHDT handling is module policy:

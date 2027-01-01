@@ -11,7 +11,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use super::bluetooth::DevicePlatform;
-use band10_firmware::bt_alloc;
+use crate::band::bt_alloc;
 use canopus_bluetooth_audio_core::{Controller, avdtp, avrcp, media};
 
 pub const REGISTRATION_NONE: u32 = 0;

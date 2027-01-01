@@ -10,17 +10,17 @@ use core::ffi::{CStr, c_void};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
+use crate::band::*;
 use band_player_core::library::{self, HEADER, RECORD};
 use band_upload::receiver::{Band, FULL_PACE, Receiver, WINDOW, Window};
 use band_upload::remote::Remote;
 use band_upload::wire::{Change, Edit, Entry, Headset, Link, Marks, Outcome, Settings, Wish};
-use band10_firmware::*;
 use canopus_abi::{CONNECT_BINARY, CanopusContext, ContextV1, SVC_TIME, services_has};
 use canopus_runtime::connect::{self, Delivery};
 
 use super::audio_stream;
-use super::gfx::firmware;
 use super::player_ui::{self, remote};
+use crate::band::screen as firmware;
 
 /// The player's own songs. Song packs lie in the folders of their watch faces.
 const FOLDER: &str = "/data/band_player";

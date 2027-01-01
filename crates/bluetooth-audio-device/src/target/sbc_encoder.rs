@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use band10_firmware::{bt_alloc, bt_free};
+use crate::band::{bt_alloc, bt_free};
 
 unsafe extern "C" {
     fn canopus_sbc_encoder_size() -> u32;

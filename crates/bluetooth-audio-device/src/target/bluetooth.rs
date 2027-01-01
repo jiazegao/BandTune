@@ -3,7 +3,7 @@
 
 use core::sync::atomic::Ordering;
 
-use band10_firmware::*;
+use crate::band::*;
 
 use canopus_bluetooth_audio_core::{
     Address, BondPreparation, DeviceName, DiscoveredDevice, Platform,

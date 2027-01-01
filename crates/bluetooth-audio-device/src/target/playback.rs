@@ -12,10 +12,10 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+use crate::band::*;
 use band_player_core::lists::{Queue, SOURCES, Source};
 use band_player_core::player::{Do, Order, Player, State};
 use band_player_core::reserve::{Reserve, Storage, Taken};
-use band10_firmware::*;
 use canopus_bluetooth_audio_core::{
     ConnectionState, StreamState,
     avrcp::{MediaControl, PlaybackStatus},

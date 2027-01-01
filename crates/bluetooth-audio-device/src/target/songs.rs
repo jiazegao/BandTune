@@ -4,11 +4,11 @@
 use core::ffi::{CStr, c_void};
 use core::fmt::Write;
 
+use crate::band::*;
 use band_player_core::library::{self, HEADER, RECORD};
 use band_player_core::lists;
 use band_player_core::player::MAX_SONGS;
 use band_upload::wire::{self, MOST_MARKS};
-use band10_firmware::*;
 
 /// The band unpacks every installed watch face into a folder of its own here.
 const MARKET: &str = "/data/app/watchface/market";

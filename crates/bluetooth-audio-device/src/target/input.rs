@@ -3,7 +3,7 @@
 use core::mem::size_of;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use band10_firmware::{bt_alloc, bt_free};
+use crate::band::{bt_alloc, bt_free};
 use canopus_bluetooth_audio_core::audio_input::AudioInput;
 
 use super::runtime::ERR_MEDIA_ALLOC;

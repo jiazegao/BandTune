@@ -1,7 +1,7 @@
 //! What the Canopus Supervisor sees: the module's descriptor and its entry points.
 
-use band10_firmware::{TARGET_ID, is_this_firmware};
-use band10_firmware::{nuttx_close, nuttx_open, nuttx_write};
+use crate::band::{TARGET_ID, is_this_firmware};
+use crate::band::{nuttx_close, nuttx_open, nuttx_write};
 use canopus_abi::*;
 use canopus_runtime::{status_put_u32, status_writer_publish};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};

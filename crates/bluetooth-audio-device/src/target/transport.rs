@@ -10,7 +10,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use band10_firmware::*;
+use crate::band::*;
 
 use canopus_bluetooth_audio_core::{
     Address, StreamState,

@@ -1,6 +1,6 @@
 [package]
 name = "canopus-bluetooth-audio-device"
-description = "BandTune as a Canopus module for the Xiaomi Smart Band 10 with firmware 3.1.33"
+description = "BandTune as a Canopus module for Xiaomi bands"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,14 +9,15 @@ license.workspace = true
 crate-type = ["staticlib"]
 
 [features]
-# The Canopus tool always asks for it.
+# The Canopus tool always asks for it, and for the feature of the target that it builds.
 device = []
+target-xiaomi-band-10-3-1-33 = ["dep:band10-firmware"]
 
 [dependencies]
 canopus-bluetooth-audio-core = { path = "../bluetooth-audio-core" }
 band-player-core = { path = "../band-player-core" }
 band-upload = { path = "../band-upload" }
-band10-firmware = { path = "../band10-firmware" }
+band10-firmware = { path = "../band10-firmware", optional = true }
 canopus-abi = { path = "../../../Canopus/sdk/rust/canopus-abi" }
 canopus-runtime = { path = "../../../Canopus/sdk/rust/canopus-runtime" }
 
