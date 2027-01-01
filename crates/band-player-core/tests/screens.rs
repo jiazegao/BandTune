@@ -117,6 +117,15 @@ fn texts(scene: &Scene) -> Vec<String> {
     texts.collect()
 }
 
+/// The texts on a button.
+fn on(scene: &Scene, button: Area) -> Vec<&str> {
+    let texts = scene.items().iter().filter_map(|item| match *item {
+        Item::Text { area, text, .. } if inside(area, button) => Some(scene.str(text)),
+        _ => None,
+    });
+    texts.collect()
+}
+
 fn says(scene: &Scene, text: &str) -> bool {
     texts(scene).iter().any(|line| line == text)
 }
@@ -382,15 +391,14 @@ fn buttons_are_easy_to_hit() {
             for (other, _) in &buttons[index + 1..] {
                 assert!(apart(*area, *other), "{place}: {action:?}");
             }
-            let to = match action {
-                Action::Open(to) => Some(*to),
-                Action::Show(_) => Some(Page::List),
-                _ => None,
+            // Back down there are only two ways: to the library, and from the player to the
+            // list that plays. What was open above is closed then.
+            let (to, back) = match action {
+                Action::Open(to) => (*to, *to == Page::Library && page != Page::Library),
+                Action::Show(_) => (Page::List, page == Page::Player),
+                _ => continue,
             };
-            if let Some(to) = &to {
-                let allowed = to.number() > page.number() || *to == Page::Library;
-                assert!(allowed && *to != page, "{place}: opens {to:?}");
-            }
+            assert!(to.number() > page.number() || back, "{place}: opens {to:?}");
         }
     });
 }
@@ -489,11 +497,7 @@ fn the_library_leads_to_everything() {
     ] {
         let mut buttons = buttons(&scene).into_iter();
         let tile = buttons.find(|button| button.1 == Show(list)).unwrap().0;
-        let on_it = scene.items().iter().filter_map(|item| match *item {
-            Item::Text { area, text, .. } if inside(area, tile) => Some(scene.str(text)),
-            _ => None,
-        });
-        assert!(on_it.eq([count, name]), "{name}");
+        assert_eq!(on(&scene, tile), [count, name]);
     }
 }
 
@@ -579,6 +583,72 @@ fn everything_about_a_song_is_around_its_cover() {
     // Without a song there is nothing to like and nothing to open.
     let none = of(&state("no song chosen"));
     assert_eq!(none, [Order, sound, time, Previous, Toggle, Next, library]);
+}
+
+/// The button at the bottom of the player names the list that plays and leads to it.
+#[test]
+fn the_player_leads_to_the_list_that_plays() {
+    let last = |scene: &Scene| *buttons(scene).last().unwrap();
+    let mut view = state("playing");
+    for (queue, name, action) in [
+        (Source::Local, "Library", Action::Open(Page::Library)),
+        (Source::Playlist(0), "Liked", Action::Show(0)),
+        (Source::Playlist(1), "List 1", Action::Show(1)),
+        (Source::Playlist(2), "List 2", Action::Show(2)),
+        (Source::Playlist(3), "List 3", Action::Show(3)),
+    ] {
+        view.queue = queue;
+        let scene = page(Page::Player, &view);
+        let (button, leads) = last(&scene);
+        assert_eq!(leads, action);
+        assert_eq!(on(&scene, button), [name]);
+        // Which list is open on another page does not matter.
+        view.source = Source::Playlist(2);
+        assert_eq!(last(&page(Page::Player, &view)), (button, leads));
+    }
+}
+
+/// What plays has a rim: the playlist in the library, and the song in every list.
+#[test]
+fn what_plays_has_a_rim() {
+    let rims = |page_: Page, view: &View| -> Vec<Action> {
+        let scene = page(page_, view);
+        let rims = scene.items().iter().filter_map(|item| match *item {
+            Item::Box { action, rim, .. } if rim != 0 => Action::from_code(action),
+            _ => None,
+        });
+        rims.collect()
+    };
+    let mut view = state("playing");
+    let song = Action::Play(view.current.unwrap());
+    // All songs play: no playlist has a rim, only the song.
+    assert_eq!(rims(Page::Library, &view), [song]);
+    for list in 0..4 {
+        view.queue = Source::Playlist(list);
+        assert_eq!(rims(Page::Library, &view), [Action::Show(list), song]);
+    }
+    // Also while the music is paused, because Play goes on with it.
+    let mut paused = state("paused");
+    paused.queue = Source::Playlist(3);
+    assert_eq!(rims(Page::Library, &paused), [Action::Show(3), song]);
+    // In a playlist it is the song alone, whichever list plays.
+    for queue in [Source::Local, Source::Playlist(0)] {
+        let mut liked = state("playlist");
+        liked.queue = queue;
+        let song = Action::Play(liked.current.unwrap());
+        assert_eq!(rims(Page::List, &liked), [song]);
+    }
+    // Nothing has a rim if the song is elsewhere.
+    view.current = None;
+    view.queue = Source::Local;
+    assert_eq!(rims(Page::Library, &view), []);
+    assert_eq!(rims(Page::List, &state("long playlist")), []);
+    // And nothing on the other pages has one.
+    every(|place, page, _, scene| {
+        let rim = |item: &Item| matches!(item, Item::Box { rim: 1.., .. });
+        let allowed = [Page::Library, Page::List].contains(&page);
+        assert!(allowed || !scene.items().iter().any(rim), "{place}");
+    });
 }
 
 #[test]

@@ -23,7 +23,7 @@ use core::ffi::{CStr, c_void};
 use core::ptr::null_mut;
 
 use band_player_core::scene::{
-    Align, Area, HEIGHT, Item, MAX_ITEMS, NONE, Overflow, Scene, TOP, WIDTH,
+    Align, Area, HEIGHT, Item, MAX_ITEMS, NONE, Overflow, RIM, Scene, TOP, WIDTH,
 };
 
 use firmware::Object;
@@ -156,6 +156,9 @@ mod style {
     pub const BG_OPACITY: u32 = 29;
     pub const BG_IMAGE: u32 = 40;
     pub const BG_IMAGE_OPACITY: u32 = 41;
+    /// A line along the edge, inside the widget. Without these two there is none.
+    pub const BORDER_WIDTH: u32 = 48;
+    pub const BORDER_COLOR: u32 = 49;
     pub const IMAGE_OPACITY: u32 = 68;
     pub const TEXT_COLOR: u32 = 88;
     pub const TEXT_FONT: u32 = 90;
@@ -400,11 +403,13 @@ fn hash_item(item: &Item, scene: &Scene) -> u32 {
             radius,
             color,
             action,
+            rim,
         } => hash
             .area(area)
             .word(radius as u16 as u32)
             .word(color)
-            .word(action),
+            .word(action)
+            .word(rim),
         Item::Text {
             area,
             text,
@@ -447,9 +452,16 @@ enum Card {
     Live,
     /// The same, and it stays so until it changes: there was no picture to be had.
     Refused,
-    /// Its picture is the widget's background. So many items after it are hidden, and this was
-    /// the radius of its corners.
-    Kept { parts: u8, radius: i16 },
+    /// Its picture is the widget's background. So many items after it are hidden, and this is
+    /// what the picture shows instead of the widget.
+    Kept { parts: u8, edge: Edge },
+}
+
+/// The radius of a box's corners, and whether it has a rim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge {
+    radius: i16,
+    rim: bool,
 }
 
 /// Called for a tap: the canvas's number and the item's action.
@@ -668,17 +680,18 @@ impl Canvas {
                 return false;
             }
             let picture = picture_of(parent_of(container), scene, index, parts);
-            let Item::Box { radius, .. } = scene.items()[index] else {
+            let Item::Box { radius, rim, .. } = scene.items()[index] else {
                 return false;
             };
             if picture.is_null() {
                 self.cards[index].set(Card::Refused);
                 return true;
             }
-            let parts = parts as u8;
-            self.cards[index].set(Card::Kept { parts, radius });
+            let (parts, rim) = (parts as u8, rim != 0);
+            let edge = Edge { radius, rim };
+            self.cards[index].set(Card::Kept { parts, edge });
             let old = replace_picture(widget, picture);
-            show_card(container, index, parts, radius, true);
+            show_card(container, index, parts, edge, true);
             if !old.is_null() {
                 firmware::free_picture(old);
             }
@@ -713,7 +726,7 @@ impl Canvas {
     }
 
     unsafe fn thaw_card(&self, container: *mut Object, index: usize) {
-        let Card::Kept { parts, radius } = self.cards[index].replace(Card::Live) else {
+        let Card::Kept { parts, edge } = self.cards[index].replace(Card::Live) else {
             return;
         };
         unsafe {
@@ -721,7 +734,7 @@ impl Canvas {
             if container.is_null() || widget.is_null() {
                 return;
             }
-            show_card(container, index, parts, radius, false);
+            show_card(container, index, parts, edge, false);
             let picture = replace_picture(widget, null_mut());
             if !picture.is_null() {
                 firmware::free_picture(picture);
@@ -733,9 +746,9 @@ impl Canvas {
     unsafe fn press(&self, container: *mut Object, index: usize, down: bool) {
         self.pressed.set(down.then_some(index));
         if let Some(card) = self.cards.get(index)
-            && let Card::Kept { parts, radius } = card.get()
+            && let Card::Kept { parts, edge } = card.get()
         {
-            unsafe { show_card(container, index, parts, radius, !down) };
+            unsafe { show_card(container, index, parts, edge, !down) };
         }
     }
 
@@ -820,19 +833,21 @@ unsafe fn replace_picture(widget: *mut Object, picture: *mut c_void) -> *mut c_v
 }
 
 /// Shows a card as its picture or as its parts. It has a picture either way.
-unsafe fn show_card(container: *mut Object, index: usize, parts: u8, radius: i16, picture: bool) {
-    let (box_opacity, radius, picture_opacity) = if picture {
-        (0, 0, 0xff)
+unsafe fn show_card(container: *mut Object, index: usize, parts: u8, edge: Edge, picture: bool) {
+    let (box_opacity, radius, picture_opacity, rim) = if picture {
+        (0, 0, 0xff, 0)
     } else {
-        (0xff, radius.max(0) as usize, 0)
+        (0xff, edge.radius.max(0) as usize, 0, RIM as usize)
     };
     let look = [
         (style::BG_OPACITY, box_opacity),
         (style::RADIUS, radius),
         (style::BG_IMAGE_OPACITY, picture_opacity),
+        (style::BORDER_WIDTH, rim),
     ];
+    let look = if edge.rim { &look[..] } else { &look[..3] };
     unsafe {
-        restyle(firmware::child(container, index as i32), false, &look, None);
+        restyle(firmware::child(container, index as i32), false, look, None);
         for part in index + 1..=index + usize::from(parts) {
             let part = firmware::child(container, part as i32);
             if part.is_null() || class_of(part) == firmware::PLAIN {
@@ -869,6 +884,7 @@ unsafe fn dress(widget: *mut Object, fresh: bool, item: &Item, scene: &Scene) ->
             radius,
             color,
             action,
+            rim,
         } => {
             let [x, y, width, height] = place(area, area.h.into());
             let look = [
@@ -883,6 +899,15 @@ unsafe fn dress(widget: *mut Object, fresh: bool, item: &Item, scene: &Scene) ->
             let pressed = (style::BG_COLOR, rgb(lighter(color)));
             unsafe {
                 restyle(widget, fresh, &look, (action != NONE).then_some(pressed));
+                // Hardly any box has a rim, so the others do without the two properties.
+                if rim != 0 || firmware::get_style(widget, style::BORDER_WIDTH, &mut 0) == 1 {
+                    let wide = if rim == 0 { 0 } else { RIM as usize };
+                    let line = [
+                        (style::BORDER_WIDTH, wide),
+                        (style::BORDER_COLOR, rgb(rim)),
+                    ];
+                    restyle(widget, fresh, &line, None);
+                }
                 set_clickable(widget, action);
             }
             action

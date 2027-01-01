@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use band_player_core::icons::{HEAD, ICONS, ROW};
 use band_player_core::lists::Source;
 use band_player_core::player::Order;
-use band_player_core::scene::{Align, Area, HEIGHT, Item, Overflow, Scene, TOP, WIDTH};
+use band_player_core::scene::{Align, Area, HEIGHT, Item, Overflow, RIM, Scene, TOP, WIDTH};
 use band_player_core::screens::{
     Device, Forget, Headphones, LIST_SONGS, Notice, Page, Playback, Playlist, SongText, View, draw,
 };
@@ -109,6 +109,7 @@ fn playing(chinese: bool) -> View<'static> {
         volume: Some(50),
         order: Order::InOrder,
         order_is_new: false,
+        queue: Source::Local,
         sleep_minutes: None,
         song_count: 27,
         source: Source::Local,
@@ -383,10 +384,25 @@ pub fn states(chinese: bool) -> Vec<(&'static str, View<'static>)> {
         (
             "playlist",
             View {
+                queue: Source::Playlist(0),
                 source: Source::Playlist(0),
                 list_count: 5,
                 list: list(3, 8),
                 current: Some(1),
+                ..playing
+            },
+        ),
+        (
+            "from a playlist",
+            View {
+                queue: Source::Playlist(0),
+                ..playing
+            },
+        ),
+        (
+            "from the last playlist",
+            View {
+                queue: Source::Playlist(3),
                 ..playing
             },
         ),
@@ -624,12 +640,25 @@ fn item(out: &mut String, scene: &Scene, item: &Item) {
             area: Area { x, y, w, h },
             radius,
             color,
+            rim,
             ..
         } => {
             let _ = write!(
                 out,
                 r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="#{color:06x}"/>"##
             );
+            if rim != 0 {
+                let (half, both) = (f32::from(RIM) / 2.0, RIM);
+                let _ = write!(
+                    out,
+                    r##"<rect x="{}" y="{}" width="{}" height="{}" rx="{}" fill="none" stroke="#{rim:06x}" stroke-width="{RIM}"/>"##,
+                    f32::from(x) + half,
+                    f32::from(y) + half,
+                    w - both,
+                    h - both,
+                    f32::from(radius) - half
+                );
+            }
         }
         Item::Image { area, path, .. } => {
             let name = scene.str(path).rsplit('/').next().unwrap_or("");

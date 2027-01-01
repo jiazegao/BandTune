@@ -122,8 +122,8 @@ cd BandTune
 
 | | |
 |---|---|
-| `canopus package --build` | builds the module: `dist/bandtune-1.0.0.canopus` |
-| `python plugin/pack.py` | builds the plugin: `dist/BandTune-plugin-1.0.0.abp` |
+| `canopus package --build` | builds the module: `dist/bandtune-<version>.canopus` |
+| `python plugin/pack.py` | builds the plugin: `dist/BandTune-plugin-<version>.abp` |
 | `cargo test` | tests everything that needs no band |
 
 The plugin comes out the same byte for byte everywhere. The module's bytes depend on the folder it is

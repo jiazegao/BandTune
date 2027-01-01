@@ -809,6 +809,7 @@ fn build(number: u32, scene: &mut Scene) {
         devices: &devices[..now.device_count],
         volume: now.volume,
         order: order(now.source),
+        queue: now.source,
         order_is_new: ui
             .ordered_ms
             .is_some_and(|since| time.wrapping_sub(since) < NEW_ORDER_MS),

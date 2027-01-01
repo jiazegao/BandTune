@@ -264,6 +264,8 @@ pub struct View<'a> {
     pub order: Order,
     pub order_is_new: bool,
     pub sleep_minutes: Option<u16>,
+    /// The list that plays now: a playlist, or all songs.
+    pub queue: Source,
     /// Songs on the band.
     pub song_count: u16,
     /// The open list, its own play order, and the part of it that is on the page:
@@ -525,6 +527,8 @@ const BLACK: u32 = 0x000000;
 const CARD: u32 = 0x24211c;
 /// The card of the song that plays.
 const CARD_ON: u32 = 0x3a2b10;
+/// The rim around what plays: the playlist in the library, and the song in every list.
+const BLUE: u32 = 0x3d94ff;
 const AMBER: u32 = 0xffb32e;
 /// The empty part of a scale.
 const TRACK: u32 = 0x423d35;
@@ -668,13 +672,13 @@ const fn order_icon(order: Order) -> Icon {
     }
 }
 
-/// The colors of a card: itself, its title, the note below.
-type Look = (u32, u32, u32);
-const PLAIN: Look = (CARD, WHITE, GREY);
+/// The colors of a card: itself and its rim, its title, the note below.
+type Look = ((u32, u32), u32, u32);
+const PLAIN: Look = ((CARD, 0), WHITE, GREY);
 /// Can be set: what it is set to has the color of everything that is on.
-const SETTING: Look = (CARD, WHITE, AMBER);
-const PLAYS: Look = (CARD_ON, AMBER, GREY);
-const DANGER: Look = (CARD_RED, RED, GREY);
+const SETTING: Look = ((CARD, 0), WHITE, AMBER);
+const PLAYS: Look = ((CARD_ON, BLUE), AMBER, GREY);
+const DANGER: Look = ((CARD_RED, 0), RED, GREY);
 
 /// Puts a page together from the top down.
 struct Pen<'a> {
@@ -738,14 +742,14 @@ impl<'a> Pen<'a> {
     /// A card over the whole width: maybe an icon, a title, maybe a note below it.
     fn card(
         &mut self,
-        (color, title_color, note_color): Look,
+        (colors, title_color, note_color): Look,
         icon: Option<Icon>,
         title: &dyn Display,
         note: Option<&dyn Display>,
         action: Action,
     ) {
         let area = Area::new(SIDE, self.y, WIDE, 72);
-        self.scene.rect(area, ROUND, color, action.code());
+        self.scene.framed(area, ROUND, colors, action.code());
         let x = if icon.is_some() { 58 } else { SIDE + 16 };
         let w = area.right() - 4 - x;
         let middle = area.y + if note.is_some() { 23 } else { 36 };
@@ -761,15 +765,19 @@ impl<'a> Pen<'a> {
 
     /// A button with its text in the middle, which can be switched off.
     fn pill(&mut self, area: Area, title: &str, on: bool, action: Action) {
-        let (color, action) = if on {
+        self.colored_pill(area, CARD, title, on, action);
+    }
+
+    fn colored_pill(&mut self, area: Area, color: u32, title: &str, on: bool, action: Action) {
+        let (title_color, action) = if on {
             (WHITE, action.code())
         } else {
             (DIM, NONE)
         };
-        self.scene.rect(area, area.h / 2, CARD, action);
+        self.scene.rect(area, area.h / 2, color, action);
         if !title.is_empty() {
             let line = (area.x + 4, area.y + area.h / 2, area.w - 8);
-            self.text(line, SONG, color, Align::Center, &title);
+            self.text(line, SONG, title_color, Align::Center, &title);
         }
     }
 
@@ -969,7 +977,7 @@ impl<'a> Pen<'a> {
         self.y += card.h + GAP;
     }
 
-    /// The playlists, two and two.
+    /// The playlists, two and two. The one that plays has a rim.
     fn tiles(&mut self) {
         let icons = [Icon::Heart, Icon::List1, Icon::List2, Icon::List3];
         let tiles = self.view.playlists.iter().zip(icons).zip(TILES);
@@ -977,8 +985,10 @@ impl<'a> Pen<'a> {
         for (number, ((list, icon), color)) in (0_u8..).zip(tiles) {
             let x = if number % 2 == 0 { SIDE } else { RIGHT };
             let area = Area::new(x, top + i16::from(number / 2) * (74 + GAP), HALF, 74);
+            let plays = self.view.queue == Source::Playlist(number);
+            let colors = (color, if plays { BLUE } else { 0 });
             self.scene
-                .rect(area, ROUND, color, Action::Show(number).code());
+                .framed(area, ROUND, colors, Action::Show(number).code());
             let (count, name) = (list.count, self.say(list_name(number)));
             let high = (x + 43, area.y + 24, HALF - 43 - 12);
             self.text(high, SMALL, WHITE, Align::Right, &count);
@@ -1107,9 +1117,17 @@ impl<'a> Pen<'a> {
         };
         self.icon(round, play, NONE);
         self.icon(right, Icon::Next, Action::Next.code());
-        let library = Area::new(46, 370, 120, 50);
-        let back = Action::Open(Page::Library);
-        self.pill(library, self.say(Word::Library), true, back);
+        // The list that plays, by its name and in its color, and the way to it.
+        let area = Area::new(46, 370, 120, 50);
+        let (name, color, open) = match view.queue {
+            Source::Local => (Word::Library, CARD, Action::Open(Page::Library)),
+            Source::Playlist(list) => (
+                list_name(list),
+                TILES.get(usize::from(list)).copied().unwrap_or(CARD),
+                Action::Show(list),
+            ),
+        };
+        self.colored_pill(area, color, self.say(name), true, open);
     }
 
     /// The song's cover on the left. Both items are always there: then the ones after them

@@ -18,6 +18,8 @@ pub const MAX_ITEMS: usize = 96;
 pub const TEXT_BYTES: usize = 3072;
 /// No action: the item does not react to taps.
 pub const NONE: u32 = 0;
+/// How thick the rim of a box is.
+pub const RIM: i16 = 3;
 
 /// A rectangle inside the scene. (0, 0) is the left end of the line at [`TOP`].
 #[repr(C)]
@@ -77,12 +79,14 @@ pub struct Span {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     /// A filled rectangle with round corners. With an action it is a button and
-    /// lights up while it is pressed.
+    /// lights up while it is pressed. `rim` is the color of a line just inside its
+    /// edge, [`RIM`] pixels thick; 0: there is none.
     Box {
         area: Area,
         radius: i16,
         color: u32,
         action: u32,
+        rim: u32,
     },
     /// `size` is the font size in pixels. Taps go to the box underneath.
     Text {
@@ -122,6 +126,7 @@ impl Scene {
         radius: 0,
         color: 0,
         action: NONE,
+        rim: 0,
     };
 
     pub const fn new() -> Self {
@@ -234,6 +239,11 @@ impl Scene {
     }
 
     pub fn rect(&mut self, area: Area, radius: i16, color: u32, action: u32) {
+        self.framed(area, radius, (color, 0), action);
+    }
+
+    /// The same with a rim.
+    pub fn framed(&mut self, area: Area, radius: i16, (color, rim): (u32, u32), action: u32) {
         self.push(
             area,
             Item::Box {
@@ -241,6 +251,7 @@ impl Scene {
                 radius,
                 color,
                 action,
+                rim,
             },
         );
     }

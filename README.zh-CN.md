@@ -101,8 +101,8 @@ cd BandTune
 
 | | |
 |---|---|
-| `canopus package --build` | 构建模块：`dist/bandtune-1.0.0.canopus` |
-| `python plugin/pack.py` | 构建插件：`dist/BandTune-plugin-1.0.0.abp` |
+| `canopus package --build` | 构建模块：`dist/bandtune-<版本>.canopus` |
+| `python plugin/pack.py` | 构建插件：`dist/BandTune-plugin-<版本>.abp` |
 | `cargo test` | 运行所有不需要手环的测试 |
 
 插件在任何电脑上构建，结果都逐字节相同。模块的结果与构建所在的文件夹有关：发布的文件在 `/work/BandTune` 中构建，Canopus 位于 `/work/Canopus`。

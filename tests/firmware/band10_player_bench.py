@@ -302,12 +302,15 @@ class PlayerMachine(bench.Module):
         count, = struct.unpack_from('<I', b, 2688)
         self.assertEqual(b[5774], 0, 'the page does not fit into its scene')
         text = lambda at: b[2692 + at[0]:2692 + at[0] + at[1]].decode()
-        self.items = []
+        self.items, self.rims = [], []
         for i in range(count):
             kind, x, y, w, h = struct.unpack_from('<I4h', b, 28 * i)
             at = 28 * i + 12
             if kind == 0:
-                self.items.append(('box', (x, y, w, h), struct.unpack_from('<I', b, at + 8)[0], None))
+                action, rim = struct.unpack_from('<2I', b, at + 8)
+                self.items.append(('box', (x, y, w, h), action, None))
+                if rim:
+                    self.rims.append((x, y, w, h))
             elif kind == 1:
                 self.items.append(('text', (x, y, w, h), 0, text(struct.unpack_from('<2H', b, at))))
             else:
@@ -344,6 +347,15 @@ class PlayerMachine(bench.Module):
     def says(self, *words):
         return all(any(w in t for t in [self.title, *self.texts()]) for w in words)
 
+    def rimmed(self):
+        """What the buttons with a blue rim are called: a playlist, a song."""
+        names = []
+        for x, y, w, h in self.rims:
+            on_it = lambda a: x <= a[0] and y <= a[1] and a[0] + a[2] <= x + w and a[1] + a[3] <= y + h
+            texts = [i[3] for i in self.items if i[0] == 'text' and on_it(i[1])]
+            names.append(texts[-1 if w < 100 else 0])  # on a playlist its number of songs comes first
+        return names
+
     def go(self, page):
         self.page = page
         self.draw()
@@ -375,7 +387,8 @@ class PlayerMachine(bench.Module):
         moves = self.raw(self.fn['tap'], self.page, action)
         to = self.r(1)
         if moves:
-            self.assertTrue(to == LIBRARY or to > self.page, f'page {self.page} cannot open {to}')
+            back = to == LIBRARY or (self.page, to) == (PLAYER, LIST)
+            self.assertTrue(back or to > self.page, f'page {self.page} cannot open {to}')
             self.page = to
         self.draw()
 
@@ -1650,6 +1663,58 @@ class Player(PlayerMachine):
             (self.disk - sum(map(len, self.files.values()))) / 1e6,
             delta=1
         )
+        self.finish()
+
+    def test_what_plays_can_be_seen_and_found(self):
+        """The playlist that plays and its song have a blue rim, and the player's button names the list."""
+        h = self.session(songs=4, seconds=60)
+        self.like('Tone 2', 'Liked', 'List 2')
+        self.like('Tone 3', 'Liked')
+        # All songs play: the button is the library's, and there only the song has a rim.
+        self.go(PLAYER)
+        self.press('Library')
+        self.assertEqual((self.page, self.rimmed()), (LIBRARY, ['Tone 3']))
+        # A look into a playlist changes nothing. The song has its rim there too.
+        self.press('Liked')
+        self.assertEqual((self.page, self.rimmed()), (LIST, ['Tone 3']))
+        self.go(PLAYER)
+        self.assertTrue(self.says('Library'), self.show())
+        # Now the playlist plays.
+        self.go(LIST)
+        self.press('Tone 2')
+        self.assertEqual(self.page, PLAYER)
+        self.wait(900)
+        self.go(PLAYER)
+        self.assertFalse(self.says('Library'), self.show())
+        self.assertEqual(self.rims, [])
+        self.press('Liked')
+        self.assertEqual((self.page, self.title, self.rimmed()), (LIST, 'Liked', ['Tone 2']))
+        self.go(LIBRARY)
+        self.assertEqual(self.rimmed(), ['Liked', 'Tone 2'])
+        # Another list that holds the song shows it, but the button still leads to the one that plays.
+        self.press('List 2')
+        self.assertEqual((self.title, self.rimmed()), ('List 2', ['Tone 2']))
+        self.go(PLAYER)
+        self.press('Liked')
+        self.assertEqual((self.page, self.title), (LIST, 'Liked'))
+        # The rim goes on with the music, and stays while it is paused.
+        self.go(PLAYER)
+        self.press('/next.bin')
+        self.wait(900)
+        self.go(LIBRARY)
+        self.assertEqual(self.rimmed(), ['Liked', 'Tone 3'])
+        self.play_pause()
+        self.wait(300)
+        self.go(LIBRARY)
+        self.assertEqual(self.rimmed(), ['Liked', 'Tone 3'])
+        # A song from the library: no playlist has a rim any more.
+        self.press('Tone 4')
+        self.wait(900)
+        self.go(LIBRARY)
+        self.assertEqual(self.rimmed(), ['Tone 4'])
+        self.go(PLAYER)
+        self.press('Library')
+        self.assertEqual(self.page, LIBRARY)
         self.finish()
 
     def test_the_strip_on_top_of_the_library(self):

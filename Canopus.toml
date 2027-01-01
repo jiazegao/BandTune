@@ -3,8 +3,8 @@ schema = 1
 
 [module]
 id = "bandtune"
-version = "1.0.0"
-version_code = 65536
+version = "1.0.1"
+version_code = 65537
 kind = "target"
 language = "rust"
 lifecycle = "resident-after-activation"

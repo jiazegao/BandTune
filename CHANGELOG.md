@@ -1,5 +1,13 @@
 # Changes
 
+## 1.0.1
+
+- The button at the bottom of the player names the playlist that plays and leads to it. While all
+  songs play, it leads to the library as before.
+- A blue rim shows what plays: the playlist in the library, and the song in every list.
+
+播放页底部的按钮会显示正在播放的歌单，点按即可打开；播放全部歌曲时仍回到曲库。正在播放的歌单和歌曲带有蓝色边框。
+
 ## 1.0.0
 
 The first public version. 首个公开版本。
