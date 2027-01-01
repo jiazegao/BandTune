@@ -1,0 +1,16 @@
+[package]
+name = "phone"
+description = "The phone's side of an upload: prepares songs and sends them. Knows nothing of AstroBox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+band-upload = { path = "../../crates/band-upload" }
+# The same colors on every machine, so that the tests can compare byte for byte.
+jpeg-decoder = { version = "0.3.2", default-features = false, features = ["platform_independent"] }
+png = "0.18.1"
+
+[dev-dependencies]
+band-player-core = { path = "../../crates/band-player-core" }

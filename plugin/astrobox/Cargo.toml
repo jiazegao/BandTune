@@ -1,0 +1,14 @@
+[package]
+name = "bandtune-plugin"
+description = "AstroBox plugin: sends songs to BandTune on the band, and deletes them there"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+phone = { path = "../phone" }
+wit-bindgen = { version = "0.63.0", features = ["async", "async-spawn"] }

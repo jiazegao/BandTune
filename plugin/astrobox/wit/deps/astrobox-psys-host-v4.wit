@@ -1,0 +1,96 @@
+// The part of AstroBox's plugin interface, API level 4, that this plugin uses. Names, types and
+// their order are AstroBox's (AstralSightStudios/AstroBox-Plugin-WIT, MIT license, state of
+// 14 November 2026, which is in AstroBox 2.2.6). Functions that are not used are left out.
+package astrobox:psys-host-v4;
+
+interface os {
+    astrobox-language: async func() -> string;
+}
+
+interface dialog {
+    record pick-config {
+        read: bool,
+        copy-to: option<string>,
+    }
+
+    record filter-config {
+        multiple: bool,
+        extensions: list<string>,
+        default-directory: string,
+        default-file-name: string,
+    }
+
+    record pick-result {
+        name: string,
+        data: list<u8>,
+    }
+
+    pick-file: async func(config: pick-config, filter: filter-config) -> result<pick-result, string>;
+}
+
+interface ui {
+    enum element-type {
+        BUTTON, INPUT, SELECT, OPTION, IMAGE, VIDEO, AUDIO, SVG, DIV, SPAN, P, TEXTAREA, SWITCH,
+        SLIDER, PROGRESS, GRID, SCROLL-AREA, CODE, CARD, TABS-ROOT, TABS-LIST, TABS-TRIGGER,
+        TABS-CONTENT, CONTEXT-MENU-ROOT, CONTEXT-MENU-TRIGGER, CONTEXT-MENU-CONTENT,
+        CONTEXT-MENU-ITEM, CONTEXT-MENU-SEPARATOR, DIALOG-ROOT, DIALOG-TRIGGER, DIALOG-CONTENT,
+        DIALOG-TITLE, DIALOG-DESCRIPTION, DIALOG-CLOSE, DROPDOWN-MENU-ROOT, DROPDOWN-MENU-TRIGGER,
+        DROPDOWN-MENU-CONTENT, DROPDOWN-MENU-ITEM, DROPDOWN-MENU-SEPARATOR, TOOLTIP, CHECKBOX,
+        SEPARATOR, BADGE,
+    }
+
+    enum flex-direction {
+        ROW, COLUMN, ROW-REVERSE, COLUMN-REVERSE,
+    }
+
+    resource element {
+        constructor(element-type: element-type, content: option<string>);
+        prop: func(name: string, value: string) -> element;
+        flex: func() -> element;
+        flex-direction: func(direction: flex-direction) -> element;
+        padding-top: func(padding: u32) -> element;
+        padding-bottom: func(padding: u32) -> element;
+        align-center: func() -> element;
+        text-color: func(color: string) -> element;
+        size: func(size: u32) -> element;
+        disabled: func() -> element;
+        child: func(child: element) -> element;
+        on: func(event: event, id: string) -> element;
+        gap: func(spacing: u32) -> element;
+        max-width: func(width: u32) -> element;
+        min-width: func(width: u32) -> element;
+        flex-grow: func(value: f32) -> element;
+        flex-shrink: func(value: f32) -> element;
+    }
+
+    enum event {
+        CLICK, HOVER, CHANGE, INPUT, FOCUS, BLUR, MOUSE-ENTER, MOUSE-LEAVE, POINTER-DOWN,
+        POINTER-UP, POINTER-MOVE, KEY-DOWN, KEY-UP, LONG-PRESS,
+    }
+
+    render: func(id: string, el: element);
+}
+
+interface device {
+    record device-info {
+        name: string,
+        addr: string
+    }
+
+    get-connected-device-list: async func() -> list<device-info>;
+}
+
+interface timer {
+    set-interval: func(interval-ms: u64, payload: string) -> u64;
+    clear-timer: func(timer-id: u64);
+}
+
+interface canopusconnect {
+    variant payload {
+        text(string),
+        binary(list<u8>),
+    }
+
+    send: async func(device-addr: string, module: string, payload: payload) -> result<_, string>;
+    listen: async func(device-addr: string, module: string) -> result<_, string>;
+}
