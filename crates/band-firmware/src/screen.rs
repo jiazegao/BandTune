@@ -1,4 +1,4 @@
-//! What the player draws with: LVGL 9 inside the firmware.
+//! What the player draws with: LVGL inside the firmware. Most bands have version 9, the 9 Pro has 8.3.
 //!
 //! Each function was identified in firmware 3.1.33 of the Band 10 by what its code does; "names
 //! itself" means that it logs its own name and source file. The other firmwares have the same
@@ -11,15 +11,8 @@ use crate::{Kind, fw};
 /// Any widget: `lv_obj_t`.
 pub type Object = c_void;
 
-/// What `lv_obj_send_event` hands to a callback.
-#[repr(C)]
-pub struct Event {
-    /// The widget whose callback runs.
-    pub target: *mut Object,
-    _origin: *mut Object,
-    pub code: u16,
-    pub data: *const c_void,
-}
+pub use fw::lvgl::{Event, color, line_height, picture_head, picture_margins, style};
+pub use fw::{DELETED, TITLE_EVERY_TIME};
 
 macro_rules! functions {
     ($($(#[$doc:meta])* fn $name:ident($($arg:ident: $type:ty),*) $(-> $result:ty)? = $address:ident;)*) => {$(
@@ -36,10 +29,6 @@ macro_rules! functions {
 functions! {
     /// `lv_obj_class_create_obj`. Names itself.
     fn create(class: usize, parent: *mut Object) -> *mut Object = CREATE;
-    /// `lv_obj_class_init_obj`: runs the constructors and tells the parent
-    /// (events 36 and 37). A zero in the first byte of `options` leaves out
-    /// the band's theme; the firmware does that itself at 0x0C40B556.
-    fn initialize(object: *mut Object, options: *const u32) = INITIALIZE;
     /// `lv_obj_delete`. Names itself; sends the event [`DELETED`] first. 284 callers.
     fn delete(object: *mut Object) = DELETE;
     /// `lv_obj_get_child`: indexes the parent's list; -1 is the last one.
@@ -79,7 +68,7 @@ functions! {
     /// `lv_label_set_text`: copies the text.
     fn set_text(label: *mut Object, text: *const u8) = SET_TEXT;
     /// `lv_label_set_long_mode`: stops both scroll animations, takes back the
-    /// dots, then sets the lowest 3 bits of the byte at 0x6C. 785 callers.
+    /// dots, then sets the lowest 3 bits of a byte. 785 callers.
     fn set_long_mode(label: *mut Object, mode: u32) = SET_LONG_MODE;
     /// `lv_image_set_src`. Names itself. Leaves everything as it was if the
     /// file cannot be read; NULL empties the widget.
@@ -124,10 +113,10 @@ pub unsafe fn get_style(object: *mut Object, property: u32, value: *mut usize) -
 /// # Safety
 /// Only on the UI task; `parent` must be alive.
 pub unsafe fn make(kind: Kind, parent: *mut Object) -> *mut Object {
-    static NO_THEME: u32 = 0;
     let object = unsafe { create(class_for(kind), parent) };
     if !object.is_null() {
-        unsafe { initialize(object, &NO_THEME) };
+        // `lv_obj_class_init_obj`: runs the constructors and tells the parent.
+        unsafe { fw::lvgl::without_theme(object) };
     }
     object
 }
@@ -196,7 +185,7 @@ pub unsafe fn title_of(record: *mut *mut Object, root: *mut Object) -> *mut Obje
 /// `label` must be a living label.
 pub unsafe fn long_mode(label: *mut Object) -> Option<u32> {
     Some(u32::from(
-        unsafe { label.cast::<u8>().add(0x6C).read() } & 7,
+        unsafe { label.cast::<u8>().add(fw::lvgl::LABEL_MODE).read() } & 7,
     ))
 }
 
@@ -206,7 +195,10 @@ pub unsafe fn long_mode(label: *mut Object) -> Option<u32> {
 /// `image` must be a living image.
 pub unsafe fn shows(image: *mut Object, path: &[u8]) -> bool {
     unsafe {
-        let current = image.cast::<*const c_char>().byte_add(0x34).read();
+        let current = image
+            .cast::<*const c_char>()
+            .byte_add(fw::lvgl::IMAGE_FILE)
+            .read();
         !current.is_null() && CStr::from_ptr(current).to_bytes() == path
     }
 }
@@ -225,5 +217,3 @@ pub unsafe fn refresh_styles(on: bool) {
     let refresh = core::ptr::with_exposed_provenance_mut::<u8>(fw::STYLE_REFRESH);
     unsafe { refresh.write_volatile(on.into()) };
 }
-
-pub use fw::{DELETED, TITLE_EVERY_TIME};

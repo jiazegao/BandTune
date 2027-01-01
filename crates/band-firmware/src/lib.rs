@@ -36,14 +36,32 @@ mod band10;
 #[cfg(feature = "target-xiaomi-band-10-3-1-33")]
 use band10 as fw;
 
-#[cfg(not(feature = "target-xiaomi-band-10-3-1-33"))]
+#[cfg(feature = "target-xiaomi-band-9-pro-3-1-190")]
+mod band9_pro;
+#[cfg(feature = "target-xiaomi-band-9-pro-3-1-190")]
+use band9_pro as fw;
+
+#[cfg(any(
+    feature = "target-xiaomi-band-10-pro-3-101-043",
+    feature = "target-xiaomi-band-11-4-100-179",
+    feature = "target-xiaomi-band-11-4-100-211"
+))]
 mod newer;
-#[cfg(not(feature = "target-xiaomi-band-10-3-1-33"))]
+#[cfg(any(
+    feature = "target-xiaomi-band-10-pro-3-101-043",
+    feature = "target-xiaomi-band-11-4-100-179",
+    feature = "target-xiaomi-band-11-4-100-211"
+))]
 use newer as fw;
 
 mod files;
+#[cfg(not(feature = "target-xiaomi-band-9-pro-3-1-190"))]
+mod lvgl9;
+#[cfg(not(feature = "target-xiaomi-band-10-3-1-33"))]
+mod no_touch_guard;
 mod records;
 pub mod screen;
+#[cfg(not(feature = "target-xiaomi-band-9-pro-3-1-190"))]
 mod service;
 mod shared;
 mod timers;
@@ -51,11 +69,10 @@ mod timers;
 pub use files::*;
 pub use fw::*;
 pub use records::*;
+#[cfg(not(feature = "target-xiaomi-band-9-pro-3-1-190"))]
 pub use service::*;
 pub use shared::*;
 pub use timers::*;
-
-const ERR_UNSUPPORTED: i32 = -38;
 
 /// The address to call a function at: the lowest bit tells the processor that it is Thumb code.
 const fn code(entry: usize) -> usize {

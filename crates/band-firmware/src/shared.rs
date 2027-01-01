@@ -58,29 +58,6 @@ pub struct PairRequestFilter {
     pub registration: u32,
 }
 
-pub unsafe fn bt_adapter_get_instance() -> *mut c_void {
-    unsafe { core::ptr::read_volatile(fw::BT_SHARED_ADAPTER as *const *mut c_void) }
-}
-
-pub unsafe fn bt_adapter_register(adapter: *mut c_void, callbacks: *const u32) -> u32 {
-    call!(
-        BT_ADAPTER_REGISTER,
-        unsafe extern "C" fn(*mut c_void, *const u32) -> u32,
-        adapter,
-        callbacks
-    )
-}
-
-/// Returns 1 while other registrations remain, 0 when nothing was left.
-pub unsafe fn bt_adapter_unregister(adapter: *mut c_void, registration: u32) -> i32 {
-    call!(
-        BT_ADAPTER_UNREGISTER,
-        unsafe extern "C" fn(*mut c_void, u32) -> i32,
-        adapter,
-        registration
-    )
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct StockBuffer {

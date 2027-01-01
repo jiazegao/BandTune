@@ -14,6 +14,32 @@
 use super::*;
 use fw::service as its;
 
+pub unsafe fn bt_adapter_get_instance() -> *mut c_void {
+    unsafe { core::ptr::read_volatile(fw::BT_SHARED_ADAPTER as *const *mut c_void) }
+}
+
+pub unsafe fn bt_adapter_register(adapter: *mut c_void, callbacks: *const u32) -> u32 {
+    call!(
+        BT_ADAPTER_REGISTER,
+        unsafe extern "C" fn(*mut c_void, *const u32) -> u32,
+        adapter,
+        callbacks
+    )
+}
+
+/// Returns 1 while other registrations remain, 0 when nothing was left.
+pub unsafe fn bt_adapter_unregister(adapter: *mut c_void, registration: u32) -> i32 {
+    call!(
+        BT_ADAPTER_UNREGISTER,
+        unsafe extern "C" fn(*mut c_void, u32) -> i32,
+        adapter,
+        registration
+    )
+}
+
+/// For the Band 9 Pro. Here the client's callbacks tell when Bluetooth goes off or on.
+pub unsafe fn bt_notice_state() {}
+
 const CLIENT_LOCK: usize = 0x08;
 const CLIENT_PROGRAM: &[u8] = b"miwear_bluetooth\0";
 const TASK_GROUP: usize = 0x08;
@@ -22,6 +48,7 @@ const FILE_PRIVATE: usize = 0x14;
 const INODE_FLAGS: usize = 0x0e;
 const INODE_SOCKET: u16 = 9;
 const STATUS_FAILED: i32 = 1;
+const ERR_UNSUPPORTED: i32 = -38;
 
 #[repr(C)]
 struct Message {

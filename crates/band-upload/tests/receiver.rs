@@ -100,6 +100,27 @@ fn songs_arrive_byte_for_byte() {
     clean(&band);
 }
 
+/// The Band 9 Pro has an older drawing library, whose pictures begin with other bytes.
+#[test]
+fn a_band_can_have_its_own_kind_of_covers() {
+    const HEAD: [u8; 4] = *b"HEAD";
+    for size in [13, 4096, 67_612] {
+        let song = Song::new(7, 9000, size);
+        let (mut band, mut receiver) = (FakeBand::default(), Phone::new());
+        band.cover_head = Some(HEAD);
+        let done = upload(&mut receiver, &mut band, &song);
+        assert_eq!(done, Outcome::new(Status::Done, 1));
+        let found = band.found().remove(0);
+        let (head, pixels) = (HEAD, &song.cover.as_ref().unwrap()[12..]);
+        assert_eq!(found.cover.unwrap(), [&head, pixels].concat());
+        assert_eq!(found.music, song.music);
+        // The phone may send it again: it is known.
+        let all = Outcome::new(Status::Done, song.plan().pieces());
+        let again = begins(&song.stream(), &song, true);
+        assert_eq!(outcome(&ask(&mut receiver, &mut band, 1, &again)), all);
+    }
+}
+
 #[test]
 fn pieces_may_overtake_each_other() {
     let song = Song::new(3, 200_000, 67_612);

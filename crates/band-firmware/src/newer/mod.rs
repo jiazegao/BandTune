@@ -3,6 +3,8 @@
 
 use super::*;
 
+pub(crate) use crate::lvgl9 as lvgl;
+
 #[cfg(feature = "target-xiaomi-band-10-pro-3-101-043")]
 #[path = "band10_pro_3_101_043.rs"]
 mod addresses;
@@ -13,6 +15,7 @@ mod addresses;
 #[path = "band11_4_100_211.rs"]
 mod addresses;
 
+pub use crate::no_touch_guard::*;
 pub use addresses::*;
 
 /// How their Bluetooth service looks. The Band 10 has the same with other numbers, and explanations.
@@ -73,28 +76,4 @@ const _: () = {
 pub(crate) unsafe fn gap_receive_cell() -> Option<*mut u32> {
     let cell = GAP_HOST_RECEIVE_SLOT as *mut u32;
     (unsafe { cell.read_volatile() } != 0).then_some(cell)
-}
-
-// ---- the touch chip ----
-//
-// The Band 10 waits up to a second for its touch chip. Whether these bands do is not known, so
-// everything is left alone here.
-
-/// See the Band 10: there something ends long waits for the touch chip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TouchReport {
-    pub guarded: bool,
-    pub held: u32,
-    pub ended: u32,
-    pub who: u8,
-    pub longest_ms: u32,
-}
-pub fn touch_report() -> TouchReport {
-    TouchReport::default()
-}
-pub fn touch_report_anew() {}
-/// # Safety
-/// None is needed here.
-pub unsafe fn touch_guard() -> bool {
-    false
 }

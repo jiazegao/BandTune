@@ -5,7 +5,7 @@ use core::ffi::CStr;
 use core::fmt::Write;
 
 use crate::band::*;
-use band_player_core::icons::{self, APP_HEAD, APP_SIZE, ICONS, ROW};
+use band_player_core::icons::{self, APP_HEAD, APP_SIZE, HEAD, ICONS, ROW};
 
 use super::files::write_all;
 
@@ -60,12 +60,13 @@ fn read_stamp() -> Option<[u8; 4]> {
 /// Writes one picture, `size` pixels wide and high.
 fn picture(
     path: *const u8,
-    head: &[u8],
+    head: &[u8; HEAD],
     size: usize,
     mut row: impl FnMut(usize) -> [u8; ROW],
 ) -> bool {
+    let own = screen::picture_head(head);
     file(path, |fd| {
-        write_all(fd, head)
+        write_all(fd, own.as_ref().map_or(head, |own| own))
             && (0..size).all(|y| row(y).get(..size * 4).is_some_and(|row| write_all(fd, row)))
     })
 }

@@ -82,6 +82,11 @@ pub trait Band: Remote {
     /// How many Data messages may be under way, 1 to [`FULL_PACE`].
     fn pace(&mut self) -> u8;
 
+    /// What a cover has to begin with on this band, in place of the first 12 bytes that the phone
+    /// sends. None: those are right.
+    fn cover_head(&self, _sent: &[u8; 12]) -> Option<[u8; 4]> {
+        None
+    }
     /// Whether the player could play the song with this record.
     fn playable(&self, record: &[u8; RECORD]) -> bool;
     fn version(&self) -> &str;
@@ -496,8 +501,15 @@ impl<F> Transfer<F> {
             } else if let Some(cover) = &mut self.cover {
                 // The zeros behind the cover only fill up its last block.
                 let rest = (Plan::COVER_AT + self.plan.cover - self.written) as usize;
-                band.write(cover, &block[..block.len().min(rest)])
-                    .map_err(storage)?;
+                let mut part = &block[..block.len().min(rest)];
+                if self.written == Plan::COVER_AT
+                    && let Some((sent, pixels)) = part.split_first_chunk()
+                    && let Some(own) = band.cover_head(sent)
+                {
+                    band.write(cover, &own).map_err(storage)?;
+                    part = pixels;
+                }
+                band.write(cover, part).map_err(storage)?;
             }
             self.written = end;
             // Somebody else may be using the storage, too.

@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) use crate::lvgl9 as lvgl;
+
 mod addresses;
 mod touch;
 

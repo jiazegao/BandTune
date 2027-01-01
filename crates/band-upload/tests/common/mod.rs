@@ -51,6 +51,8 @@ pub struct FakeBand {
     pub playing: Vec<u32>,
     /// The most songs that it deletes at a time.
     pub portion: usize,
+    /// What covers begin with here, if not with what the phone sends.
+    pub cover_head: Option<[u8; 4]>,
     pub player: FakePlayer,
 }
 
@@ -289,6 +291,7 @@ impl Default for FakeBand {
             packs: Vec::new(),
             playing: Vec::new(),
             portion: usize::MAX,
+            cover_head: None,
             player: FakePlayer::default(),
         }
     }
@@ -540,6 +543,11 @@ impl Band for FakeBand {
 
     fn pace(&mut self) -> u8 {
         self.pace
+    }
+
+    fn cover_head(&self, sent: &[u8; 12]) -> Option<[u8; 4]> {
+        assert_ne!(sent, &[0; 12], "the beginning of a cover");
+        self.cover_head
     }
 
     fn playable(&self, record: &[u8; RECORD]) -> bool {

@@ -446,6 +446,10 @@ impl Band for Here {
         }
     }
 
+    fn cover_head(&self, sent: &[u8; 12]) -> Option<[u8; 4]> {
+        crate::band::screen::picture_head(sent)
+    }
+
     fn playable(&self, record: &[u8; RECORD]) -> bool {
         library::read_record(record).is_some()
     }

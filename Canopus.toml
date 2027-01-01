@@ -16,6 +16,7 @@ sources = ["crates/bluetooth-audio-device/Cargo.toml"]
 
 [targets]
 include = [
+    "xiaomi-band-9-pro-3.1.190",
     "xiaomi-band-10-3.1.33",
     "xiaomi-band-10-pro-3.101.043",
     "xiaomi-band-11-4.100.179",
