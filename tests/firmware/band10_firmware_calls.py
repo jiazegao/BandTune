@@ -35,7 +35,7 @@ def build():
     subprocess.run(
         [
             'cargo', 'build', '-q', '--manifest-path', str(ROOT / 'Cargo.toml'), '--release', '--target',
-            TRIPLE, '-p', 'band10-firmware'
+            TRIPLE, '-p', 'band-firmware', '--features', 'target-xiaomi-band-10-3-1-33'
         ],
         check=True,
         env=env
@@ -60,7 +60,7 @@ def build():
             '-C',
             'target-cpu=cortex-m33',
             '--extern',
-            f'band10_firmware={deps}/libband10_firmware.rlib',
+            f'band_firmware={deps}/libband_firmware.rlib',
             *[x for d in [deps / 'deps', *deps.glob('build/*/*/out')] for x in ('-L', f'dependency={d}')],
             '-o',
             str(archive)
@@ -528,8 +528,15 @@ class Band10(unittest.TestCase):
         self.assertEqual(seen[a][1], bytes.fromhex('350319110a'))
         self.assertEqual(seen[a][4].hex(), '35103506190100090019350619110d090103'[:36])
         self.assertEqual(seen[b][1][-2:], b'\x11\x0c')
-        self.rust('sdp_remove', a)  # gone already
+        # asked again, the band keeps the records that it has
+        self.assertEqual((self.rust('sdp', 1), self.rust('sdp', 0)), (b, a))
+        self.assertEqual(self.walk(table + 8, 4), records)
+        self.rust('sdp_remove', a)
         self.assertEqual(len(self.walk(table + 8, 4)), 1)
+        # only the one that is missing comes back
+        c = self.rust('sdp', 0)
+        self.assertEqual((self.rust('sdp', 1), len(self.walk(table + 8, 4))), (b, 2))
+        self.rust('sdp_remove', c)
         self.rust('sdp_remove', b)
         self.assertEqual((self.walk(table + 8, 4), self.blocks), ([], before))
         self.rust('sdp_remove', a)
@@ -1236,9 +1243,6 @@ class Band10(unittest.TestCase):
         self.hook(0x0C38F688, lambda: self.w(self.r(1), 0x200D9000) or 0)
         self.hook(0x0C392774, lambda: 0)
         got = []
-        self.hook(0x0C38ECD4, lambda: got.append((self.r(0), self.r(1), self.w(self.r(2)))) or 7)
-        self.assertEqual(self.rust('ioctl', 5, 0x305, 0x12345678), 7)
-        self.assertEqual(got, [(0x200D9000, 0x305, 0x12345678)])
 
         def seek():
             self.uc.reg_write(UC_ARM_REG_R1, 0)

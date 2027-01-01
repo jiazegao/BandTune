@@ -7,7 +7,7 @@
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
-use crate::band::{TouchReport, bt_notice_state, touch_report};
+use crate::band::{TouchReport, touch_report};
 use band_player_core::lists::{PLAYLISTS, Playlists, SOURCES, Source, on_band};
 use band_player_core::player::{Order, State};
 use band_player_core::scene::Scene;
@@ -732,11 +732,10 @@ fn build(number: u32, scene: &mut Scene) {
     if !ui.told {
         tell_player(ui);
     }
-    ask_band(ui);
     if super::resident() {
-        // SAFETY: the player's callbacks are in place, and nobody here holds the core.
-        unsafe { bt_notice_state() };
+        bluetooth::sign_up_again();
     }
+    ask_band(ui);
     if super::resident()
         && let Some((snapshot, unsaved)) =
             with_core_within(LOOK, |core| (look(core), unsaved(core)))

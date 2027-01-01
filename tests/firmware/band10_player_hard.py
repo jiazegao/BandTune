@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from band10_player_bench import *
 
 AIRPODS_CARD = 'AirPods Pro'
-SDP_COMMIT = 0x0C3CB078
+SDP_COMMIT, SDP_UNREGISTER = 0x0C3CB078, 0x0C3CB190
+OURS = ['350319110a', '350919110e19110f19110c']  # what the player announces: it sends music, and has a remote control
 
 
 class Hard(PlayerMachine):
@@ -98,6 +99,43 @@ class Hard(PlayerMachine):
         self.uc.mem_write(OWNER_TASK + 0x10, bytes([103, 103]))
         self.power = 4
         self.tell(0, 4)
+
+    def announced(self, service=1):
+        """The lists of services in the band's own service records."""
+        out = []
+        for record in self.walk(self.w(self.w(0x200B7890)) + 8, 4):
+            for n in self.walk(record, 4):
+                number, length = struct.unpack('<HH', self.rd(n, 4))
+                number == service and out.append(self.rd(n + 4, length).hex())
+        return sorted(out)
+
+    def records_are_gone(self):
+        """The firmware frees them all when it takes its whole Bluetooth down (0x0c3cdd88)."""
+        for handle in self.announced(0):
+            self.raw(SDP_UNREGISTER, int(handle[2:], 16))
+        self.assertEqual(self.announced(), [])
+
+    def battery_saver(self, same, ms=20000):
+        """The band's own battery saver. Bluetooth goes off, and the band's program deletes its client and with it everybody's
+        registration. When the wearer leaves it, the program makes a new client (0x0c53c2a4), often where the old one was. The
+        service records stay all the while.
+        """
+        self.switch_off()
+        self.wait(20)
+        self.w(CLIENT, 0)
+        self.w(HANDLE, 0)
+        del self.registry[:]
+        self.wait(ms)
+        self.uc.mem_write(0x200D2000, b'\0' * 0x80)
+        client = self.client()
+        if not same:
+            self.uc.mem_write(client + 0x100, bytes(self.rd(client, 0x80)))
+            self.uc.mem_write(client, b'\xdd' * 0x80)
+            client += 0x100
+            self.w(CLIENT, client)
+        self.stock = self.raw(REGISTER, client, STOCK_TABLE)
+        self.w(HANDLE, self.stock)
+        self.switch_on()
 
     def alive(self, at):
         return self.channels[struct.unpack('<H', self.rd(at, 2))[0]][3]
@@ -1354,16 +1392,16 @@ class Hard(PlayerMachine):
         self.plays(h, 'the second opening', 6000)
         self.finish()
 
-    def off_and_on(self, before):
+    def off_and_on(self, before, records=True):
         h = self.again()
         self.real_owner()
         self.start_app()
         self.play_pause()
         self.until_heard(h, ms=8000)
         before(h)
-        commits = []
-        self.uc.hook_add(UC_HOOK_CODE, lambda *a: commits.append(self.now), None, SDP_COMMIT, SDP_COMMIT)
         self.switch_off()
+        if not records:
+            self.records_are_gone()
         self.wait(3000)
         self.go(BLUETOOTH)
         self.assertTrue(self.says('off'), self.show())
@@ -1374,10 +1412,64 @@ class Hard(PlayerMachine):
             self.wait(3000)
             self.says('Playing') or self.play_pause()
         self.plays(h, 'after Bluetooth came back', 6000)
-        self.assertEqual(len(commits), 2, 'the service records are registered once more, and only once')
+        self.assertEqual(self.announced(), OURS, 'each service is announced once')
+        self.assertEqual(len(self.tables()), 2, 'the player is signed up once')
 
     def test_bluetooth_off_and_on(self):
         self.off_and_on(lambda h: None)
+
+    def test_bluetooth_off_and_on_without_records(self):
+        self.off_and_on(lambda h: None, records=False)
+
+    def after_the_battery_saver(self, same):
+        h = self.again()
+        self.real_owner()
+        self.start_app()
+        self.play_pause()
+        self.until_heard(h, ms=8000)
+        self.hide_app()
+        self.battery_saver(same)
+        self.show_app()
+        self.wait(3000)
+        self.go(BLUETOOTH)
+        self.assertFalse(self.says('off'), self.show())
+        self.play_pause()
+        self.plays(h, 'after the battery saver', 8000)
+        self.assertEqual(self.announced(), OURS, 'each service is announced once')
+        self.assertEqual(len(self.tables()), 2, 'the player is signed up once')
+        return h
+
+    def test_battery_saver(self):
+        self.after_the_battery_saver(same=True)
+
+    def test_battery_saver_twice(self):
+        h = self.after_the_battery_saver(same=False)
+        self.hide_app()
+        self.battery_saver(same=True)
+        self.show_app()
+        self.wait(3000)
+        self.play_pause()
+        self.plays(h, 'after the second time', 8000)
+        self.assertEqual((self.announced(), len(self.tables())), (OURS, 2))
+
+    def test_pairing_after_the_battery_saver(self):
+        self.real_owner()
+        self.tones(2, 30)
+        new = Headphones()
+        new.clock = lambda: self.now
+        self.found = [(AIRPODS, new)]
+        self.start_app()
+        self.hide_app()
+        self.battery_saver(same=True)
+        self.show_app(BLUETOOTH)
+        self.until(lambda: not self.says('off'), 5000, 'Bluetooth')
+        self.press('Search')
+        self.until(lambda: self.says(AIRPODS_CARD), 5000, 'the headphones')
+        self.press(AIRPODS_CARD)
+        self.until(lambda: self.says('Connected'), 15000, 'the connection')
+        self.go(PLAYER)
+        self.play_pause()
+        self.plays(new, 'the newly paired headphones', 8000)
 
     def test_bluetooth_off_while_the_page_holds_the_core(self):
         self.off_and_on(lambda h: self.hold(20))

@@ -527,6 +527,21 @@ class Remote(Phone):
         self.until_link('away')
         self.finish()
 
+    def test_the_phone_asks_after_the_battery_saver(self):
+        """Nobody has opened a page on the band since."""
+        self.real_owner()
+        h = self.session()
+        self.hide_app()
+        self.battery_saver(same=True)
+        self.until_link('away')
+        self.wait(500)
+        self.phone_wishes(self.CONNECT, AIRPODS)
+        self.until_link('connected')
+        self.show_app(PLAYER)
+        self.play_pause()
+        self.until_heard(h)
+        self.finish()
+
     # --- beside the music
     def test_looking_and_changing_cost_the_music_nothing(self):
         for screen in (True, False):

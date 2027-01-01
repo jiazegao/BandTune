@@ -114,6 +114,8 @@ pub(crate) const RADIO_LINKS: usize = 0x2013_BDB4;
 pub(crate) const GAP_HOST_RECEIVE_SLOT: usize = 0x2013_C144;
 /// The Bluetooth task, once it runs.
 pub(crate) const BT_L2CAP_OWNER: usize = 0x2013_BDBC;
+/// Leads to the list of the band's service records.
+pub(crate) const SDP_RECORDS: usize = 0x2013_C038;
 /// The Classic address of the phone that the band belongs to.
 pub(crate) const BOUND_PHONE: usize = 0x2012_64A6;
 /// The running task's record.

@@ -1,7 +1,7 @@
 //! Adapter client: registration, callback filtering, discovery table feed,
 //! and the pair-if-needed transaction, driven by the portable controller.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::band::*;
 
@@ -444,6 +444,58 @@ pub fn register() -> Result<(), i32> {
     Ok(())
 }
 
+/// Signs up again if the player has lost its place in the service. When Bluetooth goes off, as it
+/// does in the band's battery saver, the band's own program deletes its client of the service, and
+/// the player's registration with it. Afterwards it makes another one (firmware 0x0c53c2a4), and the
+/// player would never hear that Bluetooth is back. For a task that may wait for the service; nobody
+/// else may be here meanwhile.
+pub fn sign_up_again() {
+    /// When the service was first found to be on without the player knowing, or 0.
+    static UNTOLD_SINCE: AtomicU32 = AtomicU32::new(0);
+    /// By then the news would have come, if the player's place was still there.
+    const LATE_MS: u32 = 2_000;
+    let r = runtime();
+    // SAFETY: the player's callbacks are in place, or nobody knows them yet.
+    let client = unsafe {
+        bt_notice_state();
+        bt_adapter_get_instance()
+    };
+    if client.is_null() {
+        return; // Bluetooth is off.
+    }
+    if client == adapter() {
+        if flag(FLAG_ADAPTER_ON) || unsafe { bt_adapter_get_state(client) } != ADAPTER_STATE_ON {
+            UNTOLD_SINCE.store(0, Ordering::Release);
+            return;
+        }
+        // The new client can lie where the old one was.
+        let now = super::audio_stream::monotonic_ms().unwrap_or(0) | 1;
+        let since = UNTOLD_SINCE.load(Ordering::Acquire);
+        if since == 0 {
+            UNTOLD_SINCE.store(now, Ordering::Release);
+        }
+        if since == 0 || now.wrapping_sub(since) < LATE_MS {
+            return;
+        }
+    }
+    UNTOLD_SINCE.store(0, Ordering::Release);
+    let none = core::ptr::null_mut();
+    unsafe { on_adapter_state(none, 0) };
+    r.registration_state
+        .store(REGISTRATION_NONE, Ordering::Release);
+    r.core_filter_table.store(0, Ordering::Release);
+    r.core_filter_handle.store(0, Ordering::Release);
+    flag_set(0, FLAG_ADAPTER_REGISTERED | FLAG_CORE_FILTER_INSTALLED);
+    match register() {
+        Ok(()) if flag(FLAG_ADAPTER_ON) => {
+            flag_set(0, FLAG_ADAPTER_ON);
+            unsafe { on_adapter_state(none, ADAPTER_STATE_ON) };
+        }
+        Ok(()) => {}
+        Err(error) => r.last_error.store(error, Ordering::Release),
+    }
+}
+
 /// Starts the pair-if-needed transaction: records the target, arms the
 /// transport bond wait, and submits the stock bond.
 pub fn begin_bond(address: Address) -> Result<(), i32> {
@@ -876,12 +928,14 @@ fn forget_ready_without_records() -> bool {
 /// (firmware 0x0c3b30e0), so nothing of ours is under way in the new stack.
 fn stack_is_new() {
     let r = runtime();
-    let _ = r.transport_state.compare_exchange(
-        TRANSPORT_CONNECTING,
-        TRANSPORT_FAILED,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    for (waiting, then) in [
+        (TRANSPORT_CONNECTING, TRANSPORT_FAILED),
+        (TRANSPORT_INITIALIZING, TRANSPORT_DORMANT),
+    ] {
+        let _ =
+            r.transport_state
+                .compare_exchange(waiting, then, Ordering::AcqRel, Ordering::Acquire);
+    }
     // Our service records went with the old stack (firmware 0x0c3cdd88 frees
     // them all). DORMANT has them registered again, as at the first start.
     {

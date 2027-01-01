@@ -118,6 +118,8 @@ pub(crate) const STOCK_BT_CALLBACK_DESCRIPTOR: usize = 0x2C78_2CEC;
 pub(crate) const THIS_TASK: usize = 0x2009_3A80;
 /// The lock in front of all files on /data.
 pub(crate) const YAFFS_MUTEX: usize = 0x2008_EAD4;
+/// Leads to the list of the band's service records.
+pub(crate) const SDP_RECORDS: usize = 0x200B_7890;
 /// The Classic address of the phone that the band belongs to.
 pub(crate) const BOUND_PHONE: usize = 0x2009_CD42;
 /// The large memory. It holds the heap.
