@@ -33,7 +33,7 @@ BandTune has nothing to do with Xiaomi or Apple. Use it at your own risk.
 
 | | |
 |---|---|
-| Band | Xiaomi Smart Band 10 NFC with firmware **3.1.33**. BandTune does not start on any other firmware. The Band 10 without NFC has exactly the same firmware, so it should work there as well, but nobody has tried that yet. |
+| Band | Xiaomi Smart Band 10 NFC with firmware **3.1.33**. BandTune does not start on any other firmware. The Band 10 without NFC has exactly the same firmware. BandTune runs on it in an emulator, but nobody has tried it on a real one yet. That band has less storage: room for about one hour of music at 128 kbit/s, where the NFC one has room for more than five. |
 | Canopus | 2.1.1 or newer, a watch face in AstroBox's store. On the band it says v0.2.1. |
 | AstroBox | 2.2.6 or newer |
 | Headphones | Tested with AirPods Pro 2. Others should work if they take SBC with 44.1 kHz in stereo, which nearly all do. |
